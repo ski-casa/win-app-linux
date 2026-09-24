@@ -1,0 +1,7 @@
+# Never commit workspace files or session artifacts — they carry tenant/gateway identifiers or tokens.
+*.rdpw
+*.rdp
+*.log
+__pycache__/
+*.pyc
+.cache/

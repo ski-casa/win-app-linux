@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""win-app-linux — connect to Azure Virtual Desktop (AVD) from Linux with FreeRDP 3 + CAC.
+
+A self-contained replacement for the Windows-only "Windows App", for EITaaS/DAF AVD desktops.
+Works with both Azure Government (*.wvd.azure.us) and commercial (*.wvd.microsoft.com) workspaces;
+the cloud is auto-detected from the .rdpw file (override with -g/--gov or -c/--comm).
+
+SETUP ONCE:
+    python3 win-app-linux --install         # install deps + register the CAC module + install self
+
+CONNECT:
+    win-app-linux ~/EITAAS/Developer\\ Desktop.rdpw
+    win-app-linux --rdpw ~/path/file.rdpw --gov
+    win-app-linux file.rdpw -- /window      # pass extra FreeRDP options after --
+
+CHECK (no connection):
+    win-app-linux --check ~/EITAAS/Developer\\ Desktop.rdpw
+
+At connect time it: verifies the gateway TLS certificate (OpenSSL chain + hostname) and pins that
+fingerprint for FreeRDP — working around FreeRDP 3.31's wildcard-SAN matching bug WITHOUT
+/cert:ignore; runs the Entra CAC sign-in(s) in Chrome/Edge and feeds the codes to FreeRDP itself;
+and handles the one-time per-host "Allow remote desktop connection" consent.
+
+Security: certificate verification is always enforced. No tokens are written to disk at the
+default log level. Use --debug only to troubleshoot (it logs sign-in tokens); delete the log after.
+"""
+import argparse
+import glob
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+# The AVD public client id (same in commercial and government).
+CLIENT_ID = "a85cf173-4192-42f8-81fa-777a763e6e2c"
+# The ONLY OAuth redirect registered for that client is the commercial nativeclient URI, so it is
+# used for both clouds (a *.us redirect fails with AADSTS50011). URL-encoded for the browser URL.
+REDIRECT = "https%3A%2F%2Flogin.microsoftonline.com%2Fcommon%2Foauth2%2Fnativeclient"
+# Same target, doubled '%' because FreeRDP treats avd-access as a printf format string.
+REDIRECT_FMT = "https%%3A%%2F%%2Flogin.microsoftonline.com%%2Fcommon%%2Foauth2%%2Fnativeclient"
+
+CLOUDS = {
+    "gov":  {"authority": "login.microsoftonline.us",  "gw_suffix": "wvd.azure.us"},
+    "comm": {"authority": "login.microsoftonline.com", "gw_suffix": "wvd.microsoft.com"},
+}
+
+APT_PACKAGES = ["freerdp3-x11", "pcscd", "opensc", "opensc-pkcs11",
+                "libccid", "libnss3-tools"]
+OPENSC_CANDIDATES = [
+    "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so",
+    "/usr/lib64/opensc-pkcs11.so",
+    "/usr/lib/opensc-pkcs11.so",
+    "/usr/lib/pkcs11/opensc-pkcs11.so",
+]
+BROWSERS = ["google-chrome", "microsoft-edge", "chromium", "chromium-browser"]
+
+CODE_MARK = "/oauth2/nativeclient?code="       # appears in every captured redirect
+CONNECTED_MARKERS = ("gdi_init_ex", "CONNECTION_STATE_ACTIVE")
+CAPTURE_TIMEOUT = 90
+
+
+def info(msg):
+    print(f"[win-app-linux] {msg}", flush=True)
+
+
+def err(msg):
+    print(f"[win-app-linux] {msg}", file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------- helpers
+
+def read_rdpw(path):
+    with open(path, "r", errors="ignore") as f:
+        return f.read().replace("\r", "")
+
+
+def detect_cloud(rdpw_text):
+    if "wvd.azure.us" in rdpw_text:
+        return "gov"
+    if "wvd.microsoft.com" in rdpw_text:
+        return "comm"
+    return None
+
+
+def gateway_host(rdpw_text):
+    host = None
+    for key in ("gatewayhostname:s:", "full address:s:", "alternate full address:s:"):
+        for line in rdpw_text.splitlines():
+            if line.lower().startswith(key):
+                host = line[len(key):].strip()
+                break
+        if host:
+            break
+    if host:
+        host = host.split(":")[0].strip()      # drop any :port
+    return host or None
+
+
+def verify_cert(gw):
+    """Verify the gateway cert with OpenSSL (chain + hostname); return its SHA-256 fingerprint.
+    Aborts the program if verification fails — nothing is bypassed."""
+    try:
+        s = subprocess.run(
+            ["openssl", "s_client", "-connect", f"{gw}:443", "-servername", gw,
+             "-verify_hostname", gw],
+            input="", capture_output=True, text=True, timeout=25)
+    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        err(f"could not reach {gw}:443 for certificate verification ({e}).")
+        sys.exit(1)
+    if "Verify return code: 0 (ok)" not in s.stdout:
+        err(f"Gateway {gw}: TLS certificate FAILED CA/hostname verification — not connecting.")
+        for line in s.stdout.splitlines():
+            if line.startswith(("subject=", "issuer=")) or "Verify return code" in line:
+                err("  " + line)
+        sys.exit(1)
+    x = subprocess.run(["openssl", "x509", "-noout", "-fingerprint", "-sha256"],
+                       input=s.stdout, capture_output=True, text=True)
+    fp = x.stdout.strip().split("=", 1)[-1]
+    if not fp:
+        err("could not read the gateway certificate fingerprint.")
+        sys.exit(1)
+    return fp
+
+
+def build_authz(cloud, gov_scope):
+    """The gateway sign-in URL FreeRDP will use (deterministic), so we can sign in first."""
+    authority = CLOUDS[cloud]["authority"]
+    res = "www.wvd.azure.us" if gov_scope else "www.wvd.microsoft.com"
+    scope = f"https%3A%2F%2F{res}%2F.default%20openid%20profile%20offline_access"
+    return (f"https://{authority}/common/oauth2/v2.0/authorize"
+            f"?client_id={CLIENT_ID}&response_type=code&scope={scope}&redirect_uri={REDIRECT}")
+
+
+def azure_opts(cloud, gov_scope):
+    """/azure steers FreeRDP off its commercial defaults. Commercial needs nothing."""
+    if cloud == "comm" and not gov_scope:
+        return []
+    parts = [f"ad:{CLOUDS['gov']['authority']}", "tenantid:common",
+             f"avd-access:{REDIRECT_FMT}"]
+    if gov_scope:
+        parts.append("avd-scope:https%3A%2F%2Fwww.wvd.azure.us%2F.default"
+                     "%20openid%20profile%20offline_access")
+    return ["/azure:" + ",".join(parts)]
+
+
+def open_browser(url):
+    for b in BROWSERS:
+        if shutil.which(b):
+            subprocess.Popen([b, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return b
+    return None
+
+
+def _history_hit(since):
+    best = None
+    for pat in ("~/.config/google-chrome/*/History", "~/.config/microsoft-edge/*/History",
+                "~/.config/chromium/*/History"):
+        for db in glob.glob(os.path.expanduser(pat)):
+            tmp = None
+            try:
+                fd, tmp = tempfile.mkstemp(prefix="wal-hist-")
+                os.close(fd)
+                shutil.copyfile(db, tmp)
+                con = sqlite3.connect(tmp)
+                row = con.execute(
+                    "SELECT url, last_visit_time FROM urls WHERE url LIKE ? "
+                    "ORDER BY last_visit_time DESC LIMIT 1", ("%" + CODE_MARK + "%",)).fetchone()
+                con.close()
+            except Exception:
+                row = None
+            finally:
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+            if row:
+                t = row[1] / 1e6 - 11644473600      # Chrome time (us since 1601) -> unix
+                if t >= since and (best is None or t > best[1]):
+                    best = (row[0], t)
+    return best[0] if best else None
+
+
+def _clipboard():
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk, Gdk
+        return (Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text() or "")
+    except Exception:
+        return ""
+
+
+def capture(url, consent=False):
+    """Open the sign-in URL and return the redirect (with ?code=), from browser history or the
+    clipboard. Returns None on timeout so the caller can fall back to a manual paste."""
+    if consent and "prompt=" not in url:
+        url += "&prompt=consent"
+    since = time.time() - 2
+    stale = _clipboard().strip()
+    b = open_browser(url)
+    if b is None:
+        err("no Chrome/Edge/Chromium found — cannot open the CAC sign-in.")
+        return None
+    info(f"sign-in opened in {b}; waiting for the redirect (up to {CAPTURE_TIMEOUT}s)"
+         + (" — click Allow if asked" if consent else ""))
+    deadline = time.time() + CAPTURE_TIMEOUT
+    while time.time() < deadline:
+        hit = _history_hit(since)
+        if hit:
+            return hit
+        clip = _clipboard().strip().replace("\\", "")
+        if CODE_MARK in clip and clip != stale:
+            return clip
+        time.sleep(1)
+    return None
+
+
+def manual_prompt(kind):
+    try:
+        raw = input(f"[win-app-linux] Paste the redirect URL for the {kind} sign-in, then Enter: ")
+    except EOFError:
+        return None
+    raw = raw.replace("\\", "").strip()
+    return raw if "code=" in raw else None
+
+
+# --------------------------------------------------------------------------- connect
+
+def _attempt(xcmd, gcode, consent, logf):
+    """Run xfreerdp3 once; feed the gateway code, capture any session-host sign-in.
+    Returns (connected: bool, saw_50206: bool)."""
+    proc = subprocess.Popen(xcmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    browse = 0
+    connected = False
+    saw_50206 = False
+    errors = []
+    try:
+        for line in proc.stdout:
+            logf.write(line)
+            logf.flush()
+            if any(m in line for m in CONNECTED_MARKERS) and not connected:
+                connected = True
+                info("connected — the desktop window is opening.")
+            if "AADSTS50206" in line:
+                saw_50206 = True
+            if "[ERROR]" in line and "passphrase" not in line:
+                errors.append(line.strip())
+            if line.startswith("Browse to:"):
+                browse += 1
+                url = line[len("Browse to:"):].strip()
+                if browse == 1:
+                    code = gcode                       # gateway: pre-captured, feed instantly
+                else:
+                    info("session-host sign-in...")
+                    code = capture(url, consent=consent) or manual_prompt("session host")
+                if code:
+                    try:
+                        proc.stdin.write(code + "\n")
+                        proc.stdin.flush()
+                    except BrokenPipeError:
+                        pass
+    except KeyboardInterrupt:
+        proc.terminate()
+        raise
+    proc.wait()
+    if not connected and errors:
+        err("connection did not succeed; last errors:")
+        for e in errors[-4:]:
+            err("  " + e.split("] - ", 1)[-1][:160])
+    return connected, saw_50206
+
+
+def connect(rdpw, cloud, gov_scope, extra, debug):
+    gw = gateway_host(read_rdpw(rdpw))
+    if not gw:
+        err(f"could not find a gateway hostname in {rdpw}."); sys.exit(1)
+    fp = verify_cert(gw)
+    info(f"gateway {gw}: certificate verified (chain + hostname); pinning sha256 {fp}")
+
+    logdir = os.path.expanduser("~/.cache/win-app-linux")
+    os.makedirs(logdir, exist_ok=True)
+    logpath = os.path.join(logdir, time.strftime("session-%Y%m%d-%H%M%S.log"))
+
+    base = ["xfreerdp3", rdpw, "/smartcard",
+            f"/cert:tofu,fingerprint:sha256:{fp}",
+            "/log-filters:com.freerdp.utils.passphrase:OFF"]
+    if debug:
+        base.append("/log-level:DEBUG")
+        err("WARNING: --debug logs sign-in tokens into the session log; delete it afterwards.")
+    # stdbuf keeps FreeRDP's stdout line-buffered so we see 'Browse to:' promptly.
+    xcmd = (["stdbuf", "-oL", "-eL"] if shutil.which("stdbuf") else []) + base \
+        + azure_opts(cloud, gov_scope) + extra
+
+    authz = build_authz(cloud, gov_scope)
+    consent = False
+    with open(os.open(logpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w") as logf:
+        info(f"session log: {logpath}")
+        for attempt in (1, 2):
+            info("gateway sign-in — a browser tab is opening"
+                 + (" (this is a retry with consent)" if attempt == 2 else "") + "...")
+            gcode = capture(authz) or manual_prompt("gateway")
+            if not gcode:
+                err("gateway sign-in was not completed."); return 1
+            connected, saw_50206 = _attempt(xcmd, gcode, consent, logf)
+            if connected:
+                return 0
+            if saw_50206 and attempt == 1:
+                info("this session host needs a one-time consent — retrying.")
+                consent = True
+                continue
+            return 1
+    return 1
+
+
+# --------------------------------------------------------------------------- install
+
+def _dpkg_installed(pkg):
+    return subprocess.run(["dpkg", "-s", pkg], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode == 0
+
+
+def _find_opensc():
+    for p in OPENSC_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def do_install():
+    info("checking prerequisites...")
+    missing = [p for p in APT_PACKAGES if not _dpkg_installed(p)]
+    if missing:
+        info(f"installing missing packages (sudo will prompt): {', '.join(missing)}")
+        rc = subprocess.run(["sudo", "apt-get", "install", "-y", *missing]).returncode
+        if rc != 0:
+            err("apt install failed; resolve the above and re-run --install."); return 1
+    else:
+        info("all apt packages present: " + ", ".join(APT_PACKAGES))
+
+    if not shutil.which("xfreerdp3"):
+        err("xfreerdp3 still not found after install — check the freerdp3-x11 package."); return 1
+
+    # Register the OpenSC PKCS#11 (CAC) module in the NSS DB that Chrome/Edge use.
+    so = _find_opensc()
+    if not so:
+        err("opensc-pkcs11.so not found; CAC sign-in in the browser may not work.")
+    else:
+        db = os.path.expanduser("~/.pki/nssdb")
+        os.makedirs(db, exist_ok=True)
+        if not os.path.exists(os.path.join(db, "cert9.db")):
+            subprocess.run(["certutil", "-d", f"sql:{db}", "-N", "--empty-password"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        listed = subprocess.run(["modutil", "-dbdir", f"sql:{db}", "-list"],
+                                capture_output=True, text=True).stdout.lower()
+        if "opensc" in listed:
+            info("OpenSC CAC module already registered for Chrome/Edge.")
+        else:
+            r = subprocess.run(["modutil", "-force", "-dbdir", f"sql:{db}",
+                                "-add", "OpenSC", "-libfile", so],
+                               capture_output=True, text=True)
+            info("registered the OpenSC CAC module for Chrome/Edge." if r.returncode == 0
+                 else f"could not register OpenSC module: {r.stderr.strip()[:120]}")
+
+    # Install this script to ~/.local/bin/win-app-linux.
+    dest = os.path.expanduser("~/.local/bin/win-app-linux")
+    src = os.path.realpath(sys.argv[0])
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.realpath(dest) != src:
+        shutil.copyfile(src, dest)
+    os.chmod(dest, 0o755)
+    info(f"installed launcher: {dest}")
+
+    if os.path.expanduser("~/.local/bin") not in os.environ.get("PATH", "").split(":"):
+        err("note: ~/.local/bin is not on your PATH; add it or call the full path.")
+    info("done. Download a .rdpw from the AVD web client, then:  win-app-linux <file.rdpw>")
+    return 0
+
+
+# --------------------------------------------------------------------------- cli
+
+def main():
+    argv = sys.argv[1:]
+    extra = []
+    if "--" in argv:                       # everything after -- goes to xfreerdp3
+        i = argv.index("--")
+        extra = argv[i + 1:]
+        argv = argv[:i]
+
+    ap = argparse.ArgumentParser(prog="win-app-linux", add_help=True,
+                                 description="Connect to Azure Virtual Desktop from Linux "
+                                             "(FreeRDP 3 + CAC). Government and commercial.")
+    ap.add_argument("rdpw", nargs="?", help="the .rdpw workspace file")
+    ap.add_argument("--rdpw", "--rdpfile", dest="rdpw_opt", metavar="FILE",
+                    help="the .rdpw workspace file (same as the positional argument)")
+    ap.add_argument("--install", "--build", dest="install", action="store_true",
+                    help="install dependencies + CAC module and install this launcher")
+    ap.add_argument("--check", action="store_true",
+                    help="verify prerequisites (and the gateway cert if a file is given); no connect")
+    cloud = ap.add_mutually_exclusive_group()
+    cloud.add_argument("-g", "--gov", action="store_const", const="gov", dest="cloud",
+                       help="force Azure Government (default: detect from the file)")
+    cloud.add_argument("-c", "--comm", "--commercial", action="store_const", const="comm",
+                       dest="cloud", help="force commercial Azure")
+    ap.add_argument("-b", "--gov-scope", action="store_true",
+                    help="request the Gov AVD resource scope (try only if the token step fails)")
+    ap.add_argument("--debug", action="store_true",
+                    help="run FreeRDP at DEBUG level (logs tokens — troubleshooting only)")
+    args = ap.parse_args(argv)
+
+    if args.install:
+        return do_install()
+
+    rdpw = args.rdpw_opt or args.rdpw
+
+    if args.check:
+        info("prerequisites:")
+        for p in APT_PACKAGES:
+            info(f"  {'ok ' if _dpkg_installed(p) else 'MISSING'}  {p}")
+        info(f"  {'ok ' if shutil.which('xfreerdp3') else 'MISSING'}  xfreerdp3 binary")
+        info(f"  {'ok ' if _find_opensc() else 'MISSING'}  opensc-pkcs11.so")
+        if rdpw:
+            if not os.path.isfile(rdpw):
+                err(f"file not found: {rdpw}"); return 1
+            text = read_rdpw(rdpw)
+            cl = args.cloud or detect_cloud(text)
+            gw = gateway_host(text)
+            info(f"workspace: cloud={cl or 'UNKNOWN'} gateway={gw or 'UNKNOWN'}")
+            if gw:
+                fp = verify_cert(gw)
+                info(f"gateway certificate verified; sha256 {fp}")
+        return 0
+
+    if not rdpw:
+        ap.error("a .rdpw file is required (or use --install / --check)")
+    if not os.path.isfile(rdpw):
+        err(f"file not found: {rdpw}"); return 1
+
+    cloud_sel = args.cloud or detect_cloud(read_rdpw(rdpw))
+    if not cloud_sel:
+        err("could not tell government from commercial in this file; pass -g or -c."); return 1
+    info(f"cloud: {'Azure Government' if cloud_sel == 'gov' else 'commercial Azure'}"
+         + (" (auto-detected)" if not args.cloud else ""))
+
+    if not shutil.which("xfreerdp3"):
+        err("xfreerdp3 not found — run:  win-app-linux --install"); return 1
+
+    try:
+        return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug)
+    except KeyboardInterrupt:
+        err("interrupted."); return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
