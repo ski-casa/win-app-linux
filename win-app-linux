@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """win-app-linux — connect to Azure Virtual Desktop (AVD) from Linux with FreeRDP 3 + CAC.
 
-A self-contained replacement for the Windows-only "Windows App", for EITaaS/DAF AVD desktops.
+A self-contained replacement for the Windows-only "Windows App", for AVD desktops.
 Works with both Azure Government (*.wvd.azure.us) and commercial (*.wvd.microsoft.com) workspaces;
 the cloud is auto-detected from the .rdpw file (override with -g/--gov or -c/--comm).
 
@@ -9,13 +9,13 @@ SETUP ONCE:
     python3 win-app-linux --install         # install deps + register the CAC module + install self
 
 CONNECT:
-    win-app-linux ~/EITAAS/Developer\\ Desktop.rdpw
+    win-app-linux ~/rpc/desktop.rdpw
     win-app-linux --rdpw ~/path/file.rdpw --gov
     win-app-linux file.rdpw -- /window      # pass extra FreeRDP options after --
 
 CHECK (no connection):
-    win-app-linux --check ~/EITAAS/Developer\\ Desktop.rdpw
-
+    win-app-linux --check ~/rpc/desktop.rdpw
+    
 At connect time it: verifies the gateway TLS certificate (OpenSSL chain + hostname) and pins that
 fingerprint for FreeRDP — working around FreeRDP 3.31's wildcard-SAN matching bug WITHOUT
 /cert:ignore; runs the Entra CAC sign-in(s) in Chrome/Edge and feeds the codes to FreeRDP itself;
