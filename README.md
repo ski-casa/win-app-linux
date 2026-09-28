@@ -94,13 +94,50 @@ Make sure `~/.local/bin` is on your `PATH` (default on Ubuntu; check with `echo 
 ```bash
 win-app-linux ~/path/to/workspace.rdpw          # cloud auto-detected from the file
 win-app-linux --rdpw ~/path/to/workspace.rdpw   # same, explicit flag (--rdpfile also works)
-win-app-linux workspace.rdpw -- /window         # pass extra options to FreeRDP after --
+win-app-linux workspace.rdpw -- /sound          # pass extra options to FreeRDP after --
 win-app-linux --check workspace.rdpw            # verify prerequisites + gateway cert, no connect
 ```
 
 Stay at the keyboard: a Chrome tab opens for the gateway sign-in (bounces straight through if you're
 already signed in), then a second tab for the session host — click **Allow** if Entra asks. The
 desktop window opens once connected.
+
+### Monitors
+
+Each time you connect, it reads your monitor layout, draws it, and asks which monitors to use:
+
+```text
+[win-app-linux] your monitors (* = primary):
+    +--------------------++--------------------+
+    |         1          ||         2          |
+    +--------------------++--------------------+
+    +--------------------++--------------------+
+    |        3 *         ||         4          |
+    +--------------------++--------------------+
+[win-app-linux] Which monitors? 0 = all, 1-4 = specific (e.g. 1,2), w = a window [Enter = 0]: 1,2
+[win-app-linux] display: monitors 1, 2 — Ctrl+Alt+Enter switches between full screen and a window
+```
+
+Monitors are numbered the way you'd read them: left to right, top row first.
+
+| Type | You get |
+|---|---|
+| `0` | Every monitor. |
+| `1,2` | Just those monitors (here, the top row). `1-2` and `1 2` work too. They must touch each other. |
+| `3` | One monitor, full screen. |
+| `w` | A resizable window. |
+| **Enter** | The same as last time, shown in the brackets. |
+
+Your last answer is remembered, so a repeat connection is one keypress. If your monitor layout
+changes (a laptop is undocked, say), the default goes back to all monitors. With a single monitor
+the question is just full screen or window. When there's no terminal to ask in, such as a desktop
+launcher, it uses your last answer without asking.
+
+**While connected:**
+
+- **Ctrl+Alt+Enter** switches between full screen and a window.
+- In full screen, a bar at the top of the screen has **minimize**, **restore** and **close**
+  buttons. It tucks away after a moment; move the mouse to the top edge to bring it back.
 
 ### Options
 
@@ -111,10 +148,10 @@ desktop window opens once connected.
 | `-g`, `--gov` | Force Azure Government (default: auto-detect from the file). |
 | `-c`, `--comm` | Force commercial Azure. |
 | `-b`, `--gov-scope` | Request the Gov AVD resource scope (only if the token step fails). |
-| `--check` | Verify prerequisites and the gateway certificate; do not connect. |
+| `--check` | Verify prerequisites and the gateway certificate, and show your monitors; do not connect. |
 | `--flatpak` | Use the Flatpak FreeRDP (`com.freerdp.FreeRDP`) instead of the distro's; with `--install`, install it. |
 | `--debug` | Run FreeRDP at DEBUG level. **Logs sign-in tokens** — troubleshooting only; delete the log after. |
-| `--` | Everything after `--` is passed through to `xfreerdp3` (e.g. `/window`, `/sound`). |
+| `--` | Everything after `--` is passed through to FreeRDP (e.g. `/sound`). |
 
 The session's FreeRDP output is saved under `~/.cache/win-app-linux/` (no secrets at the default log
 level).
@@ -176,8 +213,8 @@ Upstream, [FreeRDP PR #13329](https://github.com/FreeRDP/FreeRDP/pull/13329) wil
   with that).
 - The browser CAC module is set up for native Chromium-family browsers; Firefox is not wired up,
   and snap/Flatpak browsers can't be used (see Requirements).
-- Multi-monitor: the desktop spans all displays by default (as the `.rdpw` requests); add `-- /window`
-  for a single window.
+- The monitor choice has been tested on one layout (four monitors, 2×2) with the distro's FreeRDP;
+  other layouts are covered by the map and numbering tests only.
 
 ## License
 

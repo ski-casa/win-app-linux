@@ -11,7 +11,9 @@ SETUP ONCE:
 CONNECT:
     win-app-linux ~/rpc/desktop.rdpw
     win-app-linux --rdpw ~/path/file.rdpw --gov
-    win-app-linux file.rdpw -- /window      # pass extra FreeRDP options after --
+    win-app-linux file.rdpw -- /sound       # pass extra FreeRDP options after --
+  It shows a map of your monitors and asks which to use (0 = all, or numbers from the map,
+  or w for a window); Enter repeats your last answer.
 
 CHECK (no connection):
     win-app-linux --check ~/rpc/desktop.rdpw
@@ -26,6 +28,7 @@ default log level. Use --debug only to troubleshoot (it logs sign-in tokens); de
 """
 import argparse
 import glob
+import json
 import os
 import re
 import shutil
@@ -248,6 +251,240 @@ def _config_home():
     return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 
 
+# --------------------------------------------------------------------------- monitors
+
+def list_monitors(fr):
+    """The monitors as FreeRDP sees them: a list of dicts {num, id, w, h, x, y, primary}, or []
+    if they can't be read. 'id' is FreeRDP's own (what /monitors: takes); 'num' is the screen
+    number the user sees and types."""
+    cmd = (["flatpak", "run", "--command=xfreerdp", FLATPAK_FREERDP] if fr["kind"] == "flatpak"
+           else [fr["path"]])
+    try:
+        out = subprocess.run(cmd + ["/list:monitor"], capture_output=True, text=True,
+                             timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    mons = []
+    for m in re.finditer(r"^\s*(\*)?\s*\[(\d+)\]\s+(\d+)x(\d+)\s*\+(-?\d+)\+(-?\d+)", out, re.M):
+        mons.append({"id": int(m.group(2)), "w": int(m.group(3)), "h": int(m.group(4)),
+                     "x": int(m.group(5)), "y": int(m.group(6)), "primary": bool(m.group(1))})
+    return number_monitors(mons)
+
+
+def number_monitors(mons):
+    """Number the monitors 1..n the way you'd read them: left to right, top row first.
+    FreeRDP's ids follow the X server's order, which says nothing about position."""
+    rows = []
+    for m in sorted(mons, key=lambda m: (m["y"], m["x"])):
+        if rows and m["y"] < rows[-1][0]["y"] + rows[-1][0]["h"] / 2:
+            rows[-1].append(m)             # starts above the row's middle: same row
+        else:
+            rows.append([m])
+    ordered = [m for row in rows for m in sorted(row, key=lambda m: m["x"])]
+    for n, m in enumerate(ordered, 1):
+        m["num"] = n
+    return ordered
+
+
+def draw_monitors(mons, width=44, height=10):
+    """An ASCII map of the monitors, each labelled with its number (* = primary). Roughly to
+    scale within `width` columns and `height` rows, but every box stays big enough for its
+    label — positions matter here, exact proportions don't."""
+    x0 = min(m["x"] for m in mons)
+    y0 = min(m["y"] for m in mons)
+    tall = max(m["y"] + m["h"] for m in mons) - y0
+    sx = width / (max(m["x"] + m["w"] for m in mons) - x0)
+    sy = min(sx / 2.2, height / tall)      # terminal cells are about twice as tall as wide
+    sy = max(sy, 3 / min(m["h"] for m in mons))            # border, label, border
+    sx = max(min(sx, sy * 2.2 * 2.5), 8 / min(m["w"] for m in mons))
+    width = round((max(m["x"] + m["w"] for m in mons) - x0) * sx)
+    boxes = [(round((m["x"] - x0) * sx), round((m["y"] - y0) * sy),
+              round((m["x"] + m["w"] - x0) * sx) - 1, round((m["y"] + m["h"] - y0) * sy) - 1, m)
+             for m in mons]
+    rows = max(b[3] for b in boxes) + 1
+    grid = [[" "] * (width + 1) for _ in range(rows)]
+    for l, t, r, b, m in boxes:
+        for x in range(l, r + 1):
+            grid[t][x] = grid[b][x] = "-"
+        for y in range(t, b + 1):
+            grid[y][l] = grid[y][r] = "|"
+        for x, y in ((l, t), (r, t), (l, b), (r, b)):
+            grid[y][x] = "+"
+        label = f"{m['num']}{' *' if m['primary'] else ''}"
+        cx = (l + r) // 2 - len(label) // 2
+        for i, ch in enumerate(label):
+            grid[(t + b) // 2][cx + i] = ch
+    return ["    " + "".join(row).rstrip() for row in grid]
+
+
+def _adjacent(a, b):
+    """True when two monitors share an edge (RDP needs the chosen ones to be connected)."""
+    touch_x = a["x"] + a["w"] == b["x"] or b["x"] + b["w"] == a["x"]
+    touch_y = a["y"] + a["h"] == b["y"] or b["y"] + b["h"] == a["y"]
+    overlap_x = a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
+    overlap_y = a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+    return (touch_x and overlap_y) or (touch_y and overlap_x)
+
+
+def _connected(chosen):
+    seen, todo = set(), [chosen[0]]
+    while todo:
+        m = todo.pop()
+        if m["num"] in seen:
+            continue
+        seen.add(m["num"])
+        todo += [n for n in chosen if n["num"] not in seen and _adjacent(m, n)]
+    return len(seen) == len(chosen)
+
+
+def parse_choice(text, mons):
+    """What the user typed -> 'all', 'window', or a sorted list of screen numbers.
+    Raises ValueError with a message the user can act on."""
+    t = text.strip().lower()
+    if t in ("0", "a", "all"):
+        return "all"
+    if t in ("w", "win", "window"):
+        return "window"
+    n = len(mons)
+    hint = (f"type 0 for all, numbers from the map such as 1,2 — or w for a window" if n > 1
+            else "type 0 for full screen, or w for a window")
+    picked = set()
+    for part in re.split(r"[\s,]+", t):
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+        if not m:
+            raise ValueError(hint)
+        lo, hi = sorted((int(m.group(1)), int(m.group(2) or m.group(1))))
+        if lo == 0:
+            raise ValueError("0 means all monitors; type it on its own")
+        if hi > n:
+            raise ValueError(f"there is no monitor {hi}; the map shows 1 to {n}" if n > 1
+                             else hint)
+        picked.update(range(lo, hi + 1))
+    if len(picked) == n:
+        return "all"
+    by_num = {m["num"]: m for m in mons}
+    if not _connected([by_num[i] for i in sorted(picked)]):
+        raise ValueError("those monitors don't touch each other; choose ones that sit side by "
+                         "side or one above the other")
+    return sorted(picked)
+
+
+def _layout_key(mons):
+    """Identifies this monitor arrangement, so a remembered choice is dropped when it changes."""
+    return ";".join(f"{m['id']}:{m['w']}x{m['h']}+{m['x']}+{m['y']}" for m in mons)
+
+
+def _display_file():
+    return os.path.join(_config_home(), "win-app-linux", "display.json")
+
+
+def load_choice(mons):
+    """The choice made last time on this same monitor arrangement, or None."""
+    try:
+        with open(_display_file()) as f:
+            saved = json.load(f)
+        if saved.get("layout") != _layout_key(mons):
+            return None
+        return parse_choice(saved["typed"], mons)
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def save_choice(mons, choice):
+    try:
+        path = _display_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"layout": _layout_key(mons), "typed": typed(choice)}, f)
+    except OSError:
+        pass                               # remembering is a convenience, never a blocker
+
+
+def typed(choice):
+    """The choice as the user would type it: '0', 'w', or '1,2'."""
+    if choice == "all":
+        return "0"
+    if choice == "window":
+        return "w"
+    return ",".join(map(str, choice))
+
+
+def describe_choice(choice, mons):
+    if choice == "window":
+        return "a window"
+    if choice == "all":
+        return f"all {len(mons)} monitors" if len(mons) > 1 else "full screen"
+    return (f"monitor {choice[0]}" if len(choice) == 1
+            else "monitors " + ", ".join(map(str, choice)))
+
+
+def _interactive():
+    return sys.stdin.isatty()
+
+
+def ask_display(mons):
+    """Show the monitor map and ask how to display this session; Enter repeats the last answer.
+    Without a terminal (a desktop launcher, a script) the last answer is used without asking."""
+    last = load_choice(mons) or "all"
+    if not _interactive():
+        return last
+    n = len(mons)
+    if n > 1:
+        info("your monitors (* = primary):")
+        for line in draw_monitors(mons):
+            print(line)
+        question = f"Which monitors? 0 = all, 1-{n} = specific (e.g. 1,2), w = a window"
+    else:
+        question = "Full screen or a window? 0 = full screen, w = a window"
+    while True:
+        try:
+            text = input(f"[win-app-linux] {question} [Enter = {typed(last)}]: ")
+        except EOFError:
+            print()
+            return last
+        if not text.strip():
+            choice = last
+            break
+        try:
+            choice = parse_choice(text, mons)
+            break
+        except ValueError as e:
+            err(str(e))
+    save_choice(mons, choice)
+    return choice
+
+
+def display_opts(choice, mons):
+    """FreeRDP options for a choice. /multimon, /monitors: etc. override the .rdpw's own
+    `use multimon`; the floatbar gives full screen a minimize/restore/close bar at the top."""
+    floatbar = ["/floatbar:sticky:off,default:visible,show:fullscreen"]
+    if choice == "window":
+        primary = next((m for m in mons if m["primary"]), mons[0] if mons else None)
+        size = (f"/size:{primary['w'] * 4 // 5}x{primary['h'] * 4 // 5}" if primary
+                else "/size:80%")
+        return ["-multimon", "-f", size]
+    if choice == "all" or not mons:
+        return floatbar
+    # /monitors: only applies in multimon mode, so even one chosen monitor goes through it. It
+    # takes FreeRDP's ids; the system's primary goes first so it stays primary in the session.
+    chosen = sorted((m for m in mons if m["num"] in choice),
+                    key=lambda m: (not m["primary"], m["num"]))
+    return ["/multimon", "/f", "/monitors:" + ",".join(str(m["id"]) for m in chosen)] + floatbar
+
+
+def resolve_display(fr):
+    """Decide how this session is displayed (asking, when there's a terminal to ask in);
+    returns the FreeRDP options."""
+    mons = list_monitors(fr)
+    if not mons:
+        info("couldn't read the monitor layout; using the workspace's own display setting.")
+        return display_opts("all", mons)
+    choice = ask_display(mons)
+    info(f"display: {describe_choice(choice, mons)} — Ctrl+Alt+Enter switches between "
+         "full screen and a window")
+    return display_opts(choice, mons)
+
+
 def _history_hit(since):
     best = None
     for d in HISTORY_DIRS:
@@ -375,7 +612,7 @@ def _attempt(xcmd, gcode, consent, logf):
     return connected, saw_50206
 
 
-def connect(rdpw, cloud, gov_scope, extra, debug, fr):
+def connect(rdpw, cloud, gov_scope, extra, debug, fr, display):
     rdpw = os.path.abspath(rdpw)           # the Flatpak sees it by absolute path
     gw = gateway_host(read_rdpw(rdpw))
     if not gw:
@@ -393,7 +630,10 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr):
     if debug:
         base.append("/log-level:DEBUG")
         err("WARNING: --debug logs sign-in tokens into the session log; delete it afterwards.")
-    xcmd = freerdp_argv(fr, rdpw) + base + azure_opts(cloud, gov_scope) + extra
+    # Options after -- come last so they win; a /floatbar of the user's own replaces ours.
+    if any(a.startswith("/floatbar") for a in extra):
+        display = [a for a in display if not a.startswith("/floatbar")]
+    xcmd = freerdp_argv(fr, rdpw) + base + azure_opts(cloud, gov_scope) + display + extra
     info(f"using {freerdp_label(fr)}")
 
     # FreeRDP < 3.32 prints a deterministic authorize URL, so the gateway sign-in can be done
@@ -762,6 +1002,13 @@ def main():
              + (f"  [sandboxed, ignored: {', '.join(skipped)}]" if skipped else ""))
         if fr and status != "ok ":
             check_freerdp(args.flatpak)    # prints the specific warning/error
+        mons = list_monitors(fr) if _usable(fr) else []
+        if mons:
+            saved = load_choice(mons)
+            info(f"monitors (* = primary) — last choice: "
+                 f"{describe_choice(saved, mons) if saved else 'none yet (all monitors)'}")
+            for line in draw_monitors(mons):
+                print(line)
         if rdpw:
             if not os.path.isfile(rdpw):
                 err(f"file not found: {rdpw}"); return 1
@@ -790,7 +1037,8 @@ def main():
         return 1
 
     try:
-        return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug, fr)
+        display = resolve_display(fr)      # asks before any sign-in clock starts
+        return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug, fr, display)
     except KeyboardInterrupt:
         err("interrupted."); return 130
 
