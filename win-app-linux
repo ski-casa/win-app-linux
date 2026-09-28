@@ -27,12 +27,16 @@ default log level. Use --debug only to troubleshoot (it logs sign-in tokens); de
 import argparse
 import glob
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+
+if sys.version_info < (3, 7):          # subprocess capture_output/text= need 3.7 (RHEL 8 has 3.6)
+    sys.exit("win-app-linux needs Python 3.7 or newer (this is %d.%d)." % sys.version_info[:2])
 
 # The AVD public client id (same in commercial and government).
 CLIENT_ID = "a85cf173-4192-42f8-81fa-777a763e6e2c"
@@ -47,17 +51,51 @@ CLOUDS = {
     "comm": {"authority": "login.microsoftonline.com", "gw_suffix": "wvd.microsoft.com"},
 }
 
-APT_PACKAGES = ["freerdp3-x11", "pcscd", "opensc", "opensc-pkcs11",
-                "libccid", "libnss3-tools"]
+# Per package family: how to query/install packages, the FreeRDP 3 package, and the rest
+# (PC/SC daemon, CCID driver, OpenSC, NSS tools). Only "deb" is tested (Zorin 18 / Ubuntu 24.04);
+# the others use the distros' documented package names — see README.
+FAMILIES = {
+    "deb": {"name": "Debian-family", "query": ["dpkg", "-s"],
+            "install": ["apt-get", "install", "-y"], "freerdp": "freerdp3-x11",
+            "packages": ["pcscd", "opensc", "opensc-pkcs11", "libccid", "libnss3-tools"]},
+    "rpm": {"name": "RHEL-family", "query": ["rpm", "-q"],
+            "install": ["dnf", "install", "-y"], "freerdp": "freerdp",
+            "packages": ["pcsc-lite", "pcsc-lite-ccid", "opensc", "nss-tools"]},
+    "suse": {"name": "openSUSE", "query": ["rpm", "-q"],
+             "install": ["zypper", "--non-interactive", "install"], "freerdp": "freerdp",
+             "packages": ["pcsc-lite", "pcsc-ccid", "opensc", "mozilla-nss-tools"]},
+    "arch": {"name": "Arch-family", "query": ["pacman", "-Q"],
+             "install": ["pacman", "-S", "--needed", "--noconfirm"], "freerdp": "freerdp",
+             "packages": ["pcsclite", "ccid", "opensc", "nss"]},
+}
+# Globs, so multiarch dirs (x86_64-linux-gnu, aarch64-linux-gnu, ...) are all covered.
 OPENSC_CANDIDATES = [
-    "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so",
+    "/usr/lib/*-linux-gnu/opensc-pkcs11.so",
+    "/usr/lib/*-linux-gnu/pkcs11/opensc-pkcs11.so",
     "/usr/lib64/opensc-pkcs11.so",
+    "/usr/lib64/pkcs11/opensc-pkcs11.so",
     "/usr/lib/opensc-pkcs11.so",
     "/usr/lib/pkcs11/opensc-pkcs11.so",
 ]
-BROWSERS = ["google-chrome", "microsoft-edge", "chromium", "chromium-browser"]
+# Chromium-family browsers, in preference order. They all share ~/.pki/nssdb, so the one OpenSC
+# registration covers every one of them.
+BROWSERS = ["google-chrome", "microsoft-edge", "brave-browser", "brave", "vivaldi",
+            "vivaldi-stable", "chromium", "chromium-browser"]
+# Their History DBs, under $XDG_CONFIG_HOME (~/.config).
+HISTORY_DIRS = ["google-chrome", "microsoft-edge", "BraveSoftware/Brave-Browser", "vivaldi",
+                "chromium"]
+# Flatpak ids, only so we can say why an installed browser is being ignored.
+FLATPAK_BROWSERS = ["com.google.Chrome", "com.microsoft.Edge", "com.brave.Browser",
+                    "com.vivaldi.Vivaldi", "org.chromium.Chromium"]
+# Debian/Ubuntu ship FreeRDP 3 as xfreerdp3; Fedora/RHEL may ship it unversioned as xfreerdp.
+FREERDP_NAMES = ["xfreerdp3", "xfreerdp"]
+MIN_FREERDP = (3, 31, 0)        # oldest version known to work (older 3.x may lack /azure options)
+# Flathub's FreeRDP: the fallback for distros with no FreeRDP 3 package (Ubuntu 22.04, Debian 12,
+# RHEL 8/9, immutable Fedora). Its manifest grants the PC/SC socket, so the smart card works.
+FLATPAK_FREERDP = "com.freerdp.FreeRDP"
+FLATHUB = "https://flathub.org/repo/flathub.flatpakrepo"
 
-CODE_MARK = "/oauth2/nativeclient?code="       # appears in every captured redirect
+CODE_MARK = "/oauth2/nativeclient?"            # every captured redirect: this, plus a code=
 CONNECTED_MARKERS = ("gdi_init_ex", "CONNECTION_STATE_ACTIVE")
 CAPTURE_TIMEOUT = 90
 
@@ -146,19 +184,74 @@ def azure_opts(cloud, gov_scope):
     return ["/azure:" + ",".join(parts)]
 
 
-def open_browser(url):
-    for b in BROWSERS:
-        if shutil.which(b):
-            subprocess.Popen([b, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return b
+def _sandboxed(path):
+    """'snap' or 'flatpak' if the browser is a sandboxed package, else None. Sandboxed browsers
+    keep their history and NSS DB in their own tree, so neither code capture nor the CAC module
+    registration reaches them."""
+    real = os.path.realpath(path)
+    if real.startswith("/snap/"):
+        return "snap"
+    if "/flatpak/" in real:
+        return "flatpak"
+    try:                                   # Ubuntu's /usr/bin/chromium-browser is a snap wrapper
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    if head.startswith(b"#!"):
+        if b"/snap/" in head:
+            return "snap"
+        if b"flatpak run" in head:
+            return "flatpak"
     return None
+
+
+def find_browser():
+    """Return (name, skipped): the first usable browser, and the sandboxed ones passed over
+    (e.g. 'snap chromium-browser', 'flatpak com.google.Chrome')."""
+    skipped = []
+    for b in BROWSERS:
+        path = shutil.which(b)
+        if not path:
+            continue
+        kind = _sandboxed(path)
+        if kind:
+            skipped.append(f"{kind} {b}")
+            continue
+        return b, skipped
+    for app in FLATPAK_BROWSERS:           # not on PATH, but explain why they don't count
+        for d in ("/var/lib/flatpak/exports/bin",
+                  os.path.expanduser("~/.local/share/flatpak/exports/bin")):
+            if os.path.exists(os.path.join(d, app)):
+                skipped.append(f"flatpak {app}")
+    return None, skipped
+
+
+def no_browser_msg(skipped):
+    msg = ("no usable Chromium-family browser found — install Google Chrome or Microsoft Edge "
+           "from their .deb/.rpm.")
+    if skipped:
+        msg += " Sandboxed browsers can't do the CAC sign-in; ignored: " + ", ".join(skipped)
+    return msg
+
+
+def open_browser(url):
+    b, skipped = find_browser()
+    if b is None:
+        err(no_browser_msg(skipped))
+        return None
+    subprocess.Popen([b, url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return b
+
+
+def _config_home():
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
 
 
 def _history_hit(since):
     best = None
-    for pat in ("~/.config/google-chrome/*/History", "~/.config/microsoft-edge/*/History",
-                "~/.config/chromium/*/History"):
-        for db in glob.glob(os.path.expanduser(pat)):
+    for d in HISTORY_DIRS:
+        for db in glob.glob(os.path.join(_config_home(), d, "*", "History")):
             tmp = None
             try:
                 fd, tmp = tempfile.mkstemp(prefix="wal-hist-")
@@ -167,7 +260,8 @@ def _history_hit(since):
                 con = sqlite3.connect(tmp)
                 row = con.execute(
                     "SELECT url, last_visit_time FROM urls WHERE url LIKE ? "
-                    "ORDER BY last_visit_time DESC LIMIT 1", ("%" + CODE_MARK + "%",)).fetchone()
+                    "ORDER BY last_visit_time DESC LIMIT 1",
+                    ("%" + CODE_MARK + "%code=%",)).fetchone()
                 con.close()
             except Exception:
                 row = None
@@ -203,7 +297,6 @@ def capture(url, consent=False):
     stale = _clipboard().strip()
     b = open_browser(url)
     if b is None:
-        err("no Chrome/Edge/Chromium found — cannot open the CAC sign-in.")
         return None
     info(f"sign-in opened in {b}; waiting for the redirect (up to {CAPTURE_TIMEOUT}s)"
          + (" — click Allow if asked" if consent else ""))
@@ -213,7 +306,7 @@ def capture(url, consent=False):
         if hit:
             return hit
         clip = _clipboard().strip().replace("\\", "")
-        if CODE_MARK in clip and clip != stale:
+        if CODE_MARK in clip and "code=" in clip and clip != stale:
             return clip
         time.sleep(1)
     return None
@@ -231,8 +324,8 @@ def manual_prompt(kind):
 # --------------------------------------------------------------------------- connect
 
 def _attempt(xcmd, gcode, consent, logf):
-    """Run xfreerdp3 once; feed the gateway code, capture any session-host sign-in.
-    Returns (connected: bool, saw_50206: bool)."""
+    """Run FreeRDP once; feed the gateway code (pre-captured, or captured now from the URL FreeRDP
+    prints), then capture any session-host sign-in. Returns (connected: bool, saw_50206: bool)."""
     proc = subprocess.Popen(xcmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     browse = 0
@@ -248,22 +341,29 @@ def _attempt(xcmd, gcode, consent, logf):
                 info("connected — the desktop window is opening.")
             if "AADSTS50206" in line:
                 saw_50206 = True
-            if "[ERROR]" in line and "passphrase" not in line:
+            # aad-auth-helper: FreeRDP 3.32+ probes for an optional helper, logs errors when it's
+            # absent (always, in the Flatpak), then falls back to the 'Browse to:' prompt we use.
+            if "[ERROR]" in line and not any(s in line for s in ("passphrase", "aad-auth-helper")):
                 errors.append(line.strip())
             if line.startswith("Browse to:"):
                 browse += 1
                 url = line[len("Browse to:"):].strip()
-                if browse == 1:
+                has_state = re.search(r"[?&]state=", url) is not None
+                if browse == 1 and gcode and not has_state:
                     code = gcode                       # gateway: pre-captured, feed instantly
+                elif browse == 1:                      # a random state: must use this exact URL
+                    info("gateway sign-in — a browser tab is opening...")
+                    code = capture(url) or manual_prompt("gateway")
                 else:
                     info("session-host sign-in...")
                     code = capture(url, consent=consent) or manual_prompt("session host")
-                if code:
-                    try:
-                        proc.stdin.write(code + "\n")
-                        proc.stdin.flush()
-                    except BrokenPipeError:
-                        pass
+                if not code:
+                    err("sign-in was not completed.")
+                try:                                   # an empty line makes FreeRDP give up
+                    proc.stdin.write((code or "") + "\n")   # rather than wait on stdin forever
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    pass
     except KeyboardInterrupt:
         proc.terminate()
         raise
@@ -275,7 +375,8 @@ def _attempt(xcmd, gcode, consent, logf):
     return connected, saw_50206
 
 
-def connect(rdpw, cloud, gov_scope, extra, debug):
+def connect(rdpw, cloud, gov_scope, extra, debug, fr):
+    rdpw = os.path.abspath(rdpw)           # the Flatpak sees it by absolute path
     gw = gateway_host(read_rdpw(rdpw))
     if not gw:
         err(f"could not find a gateway hostname in {rdpw}."); sys.exit(1)
@@ -286,26 +387,32 @@ def connect(rdpw, cloud, gov_scope, extra, debug):
     os.makedirs(logdir, exist_ok=True)
     logpath = os.path.join(logdir, time.strftime("session-%Y%m%d-%H%M%S.log"))
 
-    base = ["xfreerdp3", rdpw, "/smartcard",
+    base = [rdpw, "/smartcard",
             f"/cert:tofu,fingerprint:sha256:{fp}",
             "/log-filters:com.freerdp.utils.passphrase:OFF"]
     if debug:
         base.append("/log-level:DEBUG")
         err("WARNING: --debug logs sign-in tokens into the session log; delete it afterwards.")
-    # stdbuf keeps FreeRDP's stdout line-buffered so we see 'Browse to:' promptly.
-    xcmd = (["stdbuf", "-oL", "-eL"] if shutil.which("stdbuf") else []) + base \
-        + azure_opts(cloud, gov_scope) + extra
+    xcmd = freerdp_argv(fr, rdpw) + base + azure_opts(cloud, gov_scope) + extra
+    info(f"using {freerdp_label(fr)}")
 
+    # FreeRDP < 3.32 prints a deterministic authorize URL, so the gateway sign-in can be done
+    # before it even asks. 3.32+ adds a random OAuth2 `state` to that URL and discards a redirect
+    # that doesn't echo it, so there the sign-in waits for the URL FreeRDP prints (in _attempt).
+    prefetch = not (fr["ver"] and fr["ver"] >= (3, 32, 0))
     authz = build_authz(cloud, gov_scope)
     consent = False
     with open(os.open(logpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w") as logf:
         info(f"session log: {logpath}")
         for attempt in (1, 2):
-            info("gateway sign-in — a browser tab is opening"
-                 + (" (this is a retry with consent)" if attempt == 2 else "") + "...")
-            gcode = capture(authz) or manual_prompt("gateway")
-            if not gcode:
-                err("gateway sign-in was not completed."); return 1
+            gcode = None
+            if attempt == 2:
+                info("retrying with consent...")
+            if prefetch:
+                info("gateway sign-in — a browser tab is opening...")
+                gcode = capture(authz) or manual_prompt("gateway")
+                if not gcode:
+                    err("gateway sign-in was not completed."); return 1
             connected, saw_50206 = _attempt(xcmd, gcode, consent, logf)
             if connected:
                 return 0
@@ -319,31 +426,242 @@ def connect(rdpw, cloud, gov_scope, extra, debug):
 
 # --------------------------------------------------------------------------- install
 
-def _dpkg_installed(pkg):
-    return subprocess.run(["dpkg", "-s", pkg], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0
-
-
-def _find_opensc():
-    for p in OPENSC_CANDIDATES:
-        if os.path.exists(p):
-            return p
+def pkg_family():
+    """A FAMILIES key, or None — from /etc/os-release ID/ID_LIKE, else the package manager present."""
+    ids = []
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k in ("ID", "ID_LIKE"):
+                    ids += v.strip('"').lower().split()
+    except OSError:
+        pass
+    if any(i in ("debian", "ubuntu") for i in ids):
+        return "deb"
+    if any(i.startswith(("opensuse", "suse", "sles", "sled")) for i in ids):
+        return "suse"
+    if any(i in ("arch", "manjaro") for i in ids):
+        return "arch"
+    if any(i in ("rhel", "fedora", "centos") for i in ids):
+        return "rpm"
+    for mgr, fam in (("dpkg", "deb"), ("pacman", "arch"), ("zypper", "suse"), ("rpm", "rpm")):
+        if shutil.which(mgr):
+            return fam
     return None
 
 
-def do_install():
-    info("checking prerequisites...")
-    missing = [p for p in APT_PACKAGES if not _dpkg_installed(p)]
-    if missing:
-        info(f"installing missing packages (sudo will prompt): {', '.join(missing)}")
-        rc = subprocess.run(["sudo", "apt-get", "install", "-y", *missing]).returncode
-        if rc != 0:
-            err("apt install failed; resolve the above and re-run --install."); return 1
-    else:
-        info("all apt packages present: " + ", ".join(APT_PACKAGES))
+def _ostree():
+    """Immutable rpm-ostree systems (Silverblue, Kinoite, Bazzite): dnf can't install there."""
+    return os.path.exists("/run/ostree-booted")
 
-    if not shutil.which("xfreerdp3"):
-        err("xfreerdp3 still not found after install — check the freerdp3-x11 package."); return 1
+
+def _pkg_installed(family, pkg):
+    if family not in FAMILIES:
+        return False
+    try:
+        return subprocess.run(FAMILIES[family]["query"] + [pkg], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except FileNotFoundError:
+        return False
+
+
+def all_packages(family):
+    return [FAMILIES[family]["freerdp"]] + FAMILIES[family]["packages"]
+
+
+def _version_of(argv):
+    """Parse 'This is FreeRDP version X.Y.Z' from `argv --version`; None if that can't run."""
+    try:
+        out = subprocess.run(argv + ["--version"], capture_output=True, text=True,
+                             timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"version (\d+)\.(\d+)\.(\d+)", out)
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def native_freerdp():
+    """(path, version) of the first FreeRDP 3 binary on PATH — or of a FreeRDP 2 binary if that's
+    all there is, so the caller can explain the rejection; (None, None) if none."""
+    fallback = (None, None)
+    for name in FREERDP_NAMES:
+        path = shutil.which(name)
+        if not path:
+            continue
+        ver = _version_of([path])
+        if ver and ver[0] == 3:
+            return path, ver
+        if fallback[0] is None:
+            fallback = (path, ver)
+    return fallback
+
+
+def flatpak_freerdp():
+    """Version of the Flatpak FreeRDP: a tuple, () if installed but unparseable, None if absent."""
+    if not shutil.which("flatpak"):
+        return None
+    r = subprocess.run(["flatpak", "info", FLATPAK_FREERDP], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return None
+    return _version_of(["flatpak", "run", "--command=xfreerdp", FLATPAK_FREERDP]) or ()
+
+
+def find_freerdp(prefer_flatpak=False):
+    """Pick the FreeRDP to run: {'kind': 'native'|'flatpak', 'path', 'ver'}, or None.
+    Native FreeRDP 3 wins unless prefer_flatpak; the Flatpak is the fallback when the distro has
+    none (or only FreeRDP 2). A lone FreeRDP 2 is returned so the caller can explain."""
+    path, ver = native_freerdp()
+    native = {"kind": "native", "path": path, "ver": ver} if path else None
+    if prefer_flatpak or not _usable(native):
+        fp = flatpak_freerdp()
+        if fp is not None:
+            return {"kind": "flatpak", "path": FLATPAK_FREERDP, "ver": fp}
+    return native
+
+
+def _usable(fr):
+    """Flathub only ships FreeRDP 3; a native binary must prove it's 3.x."""
+    return bool(fr) and (fr["kind"] == "flatpak" or bool(fr["ver"] and fr["ver"][0] == 3))
+
+
+def _fmt_ver(v):
+    return ".".join(map(str, v)) if v else "unknown"
+
+
+def freerdp_label(fr):
+    kind = "flatpak " if fr["kind"] == "flatpak" else ""
+    return f"{kind}{fr['path']} {_fmt_ver(fr['ver'])}"
+
+
+def freerdp_argv(fr, rdpw):
+    """The leading argv for running FreeRDP. stdbuf keeps stdout line-buffered so 'Browse to:'
+    shows up promptly; for the Flatpak it must be the runtime's own stdbuf, inside the sandbox."""
+    if fr["kind"] == "flatpak":
+        # The app only sees ~/Downloads by default, so grant read access to the .rdpw's directory.
+        # --socket=pcsc is already in the app's manifest; repeating it here means a future
+        # manifest change can't silently take the smart card away.
+        return ["flatpak", "run", "--socket=pcsc",
+                f"--filesystem={os.path.dirname(rdpw)}:ro",
+                "--command=stdbuf", FLATPAK_FREERDP, "-oL", "-eL", "xfreerdp"]
+    return (["stdbuf", "-oL", "-eL"] if shutil.which("stdbuf") else []) + [fr["path"]]
+
+
+def check_freerdp(prefer_flatpak=False):
+    """Find a usable FreeRDP 3 and report on it. Returns its descriptor, or None."""
+    fr = find_freerdp(prefer_flatpak)
+    if not fr:
+        err(f"FreeRDP 3 not found (xfreerdp3 / xfreerdp / Flatpak {FLATPAK_FREERDP}) — run:  "
+            "win-app-linux --install")
+        return None
+    if not _usable(fr):
+        err(f"{fr['path']} is FreeRDP {_fmt_ver(fr['ver'])}; FreeRDP 3 is required (FreeRDP 2 "
+            "has no Entra sign-in). Run --install to add the Flatpak build.")
+        return None
+    if prefer_flatpak and fr["kind"] != "flatpak":
+        err(f"warning: --flatpak given but {FLATPAK_FREERDP} isn't installed; using "
+            f"{freerdp_label(fr)}. Run --install --flatpak to add it.")
+    if fr["ver"] and fr["ver"] < MIN_FREERDP:
+        err(f"warning: {freerdp_label(fr)} is older than the tested {_fmt_ver(MIN_FREERDP)}; "
+            "it may reject the /azure options. On Ubuntu 24.04 enable noble-updates, or run "
+            "--install --flatpak for a current build.")
+    return fr
+
+
+def install_flatpak_freerdp(family):
+    """Install FreeRDP from Flathub, user-level (no root), for distros without FreeRDP 3."""
+    if not shutil.which("flatpak"):
+        if family is None:
+            err("flatpak is not installed; install it, then re-run --install."); return False
+        info("installing flatpak (sudo will prompt)...")
+        if subprocess.run(["sudo", *FAMILIES[family]["install"], "flatpak"]).returncode != 0:
+            err("could not install flatpak."); return False
+    info(f"installing FreeRDP {FLATPAK_FREERDP} from Flathub (user-level; ~100 MB, plus the "
+         "runtime if this is the first Flatpak)...")
+    subprocess.run(["flatpak", "remote-add", "--user", "--if-not-exists", "flathub", FLATHUB])
+    rc = subprocess.run(["flatpak", "install", "--user", "-y", "--noninteractive", "flathub",
+                         FLATPAK_FREERDP]).returncode
+    if rc != 0:
+        err("Flatpak install failed; resolve the above and re-run --install."); return False
+    return True
+
+
+def _ensure_pcscd():
+    """Make sure the smart-card daemon will run. Debian/Ubuntu enable it on install; RHEL doesn't."""
+    if not shutil.which("systemctl"):
+        return
+    for unit in ("pcscd.socket", "pcscd.service"):
+        if subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0:
+            return
+    info("enabling the pcscd smart-card service (sudo may prompt)...")
+    if subprocess.run(["sudo", "systemctl", "enable", "--now", "pcscd.socket"]).returncode != 0:
+        err("could not enable pcscd.socket; the CAC reader may not be visible.")
+
+
+def _find_opensc():
+    for pat in OPENSC_CANDIDATES:
+        for p in sorted(glob.glob(pat)):
+            if os.path.exists(p):
+                return p
+    return None
+
+
+def do_install(prefer_flatpak=False):
+    info("checking prerequisites...")
+    family = pkg_family()
+    if family is None:
+        err("unrecognized distro (no apt, dnf, zypper or pacman). Install these yourself, "
+            "then re-run --install:")
+        for fam in FAMILIES.values():
+            err(f"  {fam['name']:14} " + " ".join([fam["freerdp"]] + fam["packages"]))
+    else:
+        fam = FAMILIES[family]
+        if family != "deb":
+            info(f"{fam['name']} distro detected — this path is untested; please report issues.")
+        missing = [p for p in fam["packages"] if not _pkg_installed(family, p)]
+        if missing and _ostree():
+            err("this is an immutable (rpm-ostree) system; layer the packages, reboot, then "
+                "re-run --install (FreeRDP itself comes from the Flatpak, no layering needed):")
+            err("  sudo rpm-ostree install " + " ".join(missing))
+            return 1
+        if missing:
+            if not shutil.which("sudo"):
+                err("sudo not found; install as root:  " + " ".join(missing)); return 1
+            info(f"installing missing packages (sudo will prompt): {', '.join(missing)}")
+            rc = subprocess.run(["sudo", *fam["install"], *missing]).returncode
+            if rc != 0:
+                err("package install failed; resolve the above and re-run --install.")
+                if family == "deb":
+                    err("(on Debian, your user may need to be in the 'sudo' group:  "
+                        "su -c 'usermod -aG sudo $USER', then log out and back in)")
+                return 1
+        else:
+            info("all packages present: " + ", ".join(fam["packages"]))
+        # FreeRDP 3 from the distro, unless the Flatpak was asked for. This one may legitimately
+        # fail (no such package on older releases) — the Flatpak covers that below.
+        if not prefer_flatpak and not _ostree() and not _pkg_installed(family, fam["freerdp"]):
+            info(f"installing {fam['freerdp']} (sudo will prompt)...")
+            if subprocess.run(["sudo", *fam["install"], fam["freerdp"]]).returncode != 0:
+                err(f"{fam['freerdp']} is unavailable or failed to install — "
+                    "falling back to the Flatpak build.")
+
+    _ensure_pcscd()
+
+    fr = find_freerdp(prefer_flatpak)
+    if not _usable(fr) or (prefer_flatpak and fr["kind"] != "flatpak"):
+        if fr and fr["kind"] == "native" and not _usable(fr):
+            info(f"{fr['path']} is FreeRDP {_fmt_ver(fr['ver'])}; a FreeRDP 3 build is needed.")
+        if not install_flatpak_freerdp(family):
+            return 1
+    fr = check_freerdp(prefer_flatpak)
+    if not fr:
+        return 1
+    info(f"FreeRDP: {freerdp_label(fr)}")
+
+    b, skipped = find_browser()
+    if b is None:
+        err(no_browser_msg(skipped))
 
     # Register the OpenSC PKCS#11 (CAC) module in the NSS DB that Chrome/Edge use.
     so = _find_opensc()
@@ -386,7 +704,7 @@ def do_install():
 def main():
     argv = sys.argv[1:]
     extra = []
-    if "--" in argv:                       # everything after -- goes to xfreerdp3
+    if "--" in argv:                       # everything after -- goes to FreeRDP
         i = argv.index("--")
         extra = argv[i + 1:]
         argv = argv[:i]
@@ -410,19 +728,40 @@ def main():
                     help="request the Gov AVD resource scope (try only if the token step fails)")
     ap.add_argument("--debug", action="store_true",
                     help="run FreeRDP at DEBUG level (logs tokens — troubleshooting only)")
+    ap.add_argument("--flatpak", action="store_true",
+                    help=f"use (or with --install, install) the Flatpak FreeRDP {FLATPAK_FREERDP} "
+                         "even if the distro has FreeRDP 3")
     args = ap.parse_args(argv)
 
     if args.install:
-        return do_install()
+        return do_install(args.flatpak)
 
     rdpw = args.rdpw_opt or args.rdpw
 
     if args.check:
-        info("prerequisites:")
-        for p in APT_PACKAGES:
-            info(f"  {'ok ' if _dpkg_installed(p) else 'MISSING'}  {p}")
-        info(f"  {'ok ' if shutil.which('xfreerdp3') else 'MISSING'}  xfreerdp3 binary")
+        family = pkg_family()
+        fam_name = FAMILIES[family]["name"] if family else "unknown distro"
+        info(f"prerequisites ({fam_name}{', rpm-ostree' if _ostree() else ''}):")
+        for p in (all_packages(family) if family else []):
+            info(f"  {'ok ' if _pkg_installed(family, p) else 'MISSING'}  {p}")
+        fr = find_freerdp(args.flatpak)
+        if not fr:
+            status, label = "MISSING", f"xfreerdp3 / xfreerdp / flatpak {FLATPAK_FREERDP}"
+        elif not _usable(fr):
+            status, label = "BAD ", freerdp_label(fr)
+        elif fr["ver"] and fr["ver"] < MIN_FREERDP:
+            status, label = "OLD ", freerdp_label(fr)
+        else:
+            status, label = "ok ", freerdp_label(fr)
+        info(f"  {status}  FreeRDP ({label})")
+        if fr and fr["kind"] == "native" and flatpak_freerdp() is not None:
+            info(f"        (flatpak {FLATPAK_FREERDP} is also installed; use it with --flatpak)")
         info(f"  {'ok ' if _find_opensc() else 'MISSING'}  opensc-pkcs11.so")
+        b, skipped = find_browser()
+        info(f"  {'ok ' if b else 'MISSING'}  browser ({b or 'Chrome/Edge/Brave/Vivaldi/Chromium'})"
+             + (f"  [sandboxed, ignored: {', '.join(skipped)}]" if skipped else ""))
+        if fr and status != "ok ":
+            check_freerdp(args.flatpak)    # prints the specific warning/error
         if rdpw:
             if not os.path.isfile(rdpw):
                 err(f"file not found: {rdpw}"); return 1
@@ -446,11 +785,12 @@ def main():
     info(f"cloud: {'Azure Government' if cloud_sel == 'gov' else 'commercial Azure'}"
          + (" (auto-detected)" if not args.cloud else ""))
 
-    if not shutil.which("xfreerdp3"):
-        err("xfreerdp3 not found — run:  win-app-linux --install"); return 1
+    fr = check_freerdp(args.flatpak)
+    if not fr:
+        return 1
 
     try:
-        return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug)
+        return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug, fr)
     except KeyboardInterrupt:
         err("interrupted."); return 130
 

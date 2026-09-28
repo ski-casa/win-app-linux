@@ -31,13 +31,25 @@ At connect time it:
 
 ## Requirements
 
-- A Debian/Ubuntu-based distro (tested on **Zorin OS 18.1 / Ubuntu 24.04 "noble"**, FreeRDP **3.31**).
-- **FreeRDP 3** (`xfreerdp3`), PC/SC + OpenSC for the smart card, and `libnss3-tools` — all installed
-  by `--install`.
-- **Google Chrome or Microsoft Edge** with the OpenSC module registered (the CAC sign-in happens in
-  the browser; Firefox is not supported for this). `--install` registers it.
+- A supported distro family (`--install` detects it from `/etc/os-release`):
+  - **Debian/Ubuntu** (`apt`) — tested on **Zorin OS 18.1 / Ubuntu 24.04 "noble"**, FreeRDP **3.31**
+    (from `noble-updates`; the original noble release has 3.5.0, which gets a warning).
+  - **RHEL/Fedora/Rocky/Alma** (`dnf`), **openSUSE** (`zypper`), **Arch/Manjaro** (`pacman`) —
+    supported by `--install` but **untested**.
+  - Immutable rpm-ostree systems (Silverblue, Kinoite, Bazzite) — `--install` prints the
+    `rpm-ostree` command to layer the host packages; FreeRDP comes from the Flatpak.
+- **FreeRDP 3.31 or newer.** Either the distro's package (`xfreerdp3`, or `xfreerdp` where it's
+  shipped unversioned) or the **Flatpak** `com.freerdp.FreeRDP` from Flathub. `--install` uses the
+  distro package when the release has one, and falls back to the Flatpak when it doesn't (Ubuntu
+  22.04, Debian 12, RHEL 8/9) or when it's FreeRDP 2. FreeRDP 2 is rejected; older 3.x gets a warning.
+- PC/SC + OpenSC for the smart card, and the NSS tools — all installed by `--install`.
+- **Python 3.7+** and `openssl` (present on every supported release).
+- A **Chromium-family browser installed natively** — Google Chrome, Microsoft Edge, Brave, Vivaldi,
+  or the distro's Chromium package — with the OpenSC module registered (the CAC sign-in happens in
+  the browser; Firefox is not supported for this). `--install` registers it once for all of them.
+  **Snap and Flatpak browsers are skipped** (Ubuntu's default Chromium is a snap): they keep their
+  history and certificate database inside their sandbox, out of reach.
 - A CAC/PIV reader that works locally (`pkcs11-tool ... -O --type cert` lists your certificates).
-- `python3` and `openssl` (present by default).
 
 ## Install
 
@@ -46,8 +58,25 @@ At connect time it:
 python3 win-app-linux --install
 ```
 
-This verifies/installs the apt packages, registers the OpenSC CAC module for Chrome/Edge, and copies
-the launcher to `~/.local/bin/win-app-linux`. It is idempotent — safe to re-run.
+This detects the distro family, verifies/installs the packages, makes sure the `pcscd` smart-card
+service is running, gets a FreeRDP 3 (distro package, else the Flatpak), registers the OpenSC CAC
+module for the browser, and copies the launcher to `~/.local/bin/win-app-linux`. It is idempotent —
+safe to re-run.
+
+| Family | FreeRDP package | Other packages |
+|---|---|---|
+| Debian/Ubuntu | `freerdp3-x11` | `pcscd opensc opensc-pkcs11 libccid libnss3-tools` |
+| RHEL/Fedora | `freerdp` | `pcsc-lite pcsc-lite-ccid opensc nss-tools` |
+| openSUSE | `freerdp` | `pcsc-lite pcsc-ccid opensc mozilla-nss-tools` |
+| Arch | `freerdp` | `pcsclite ccid opensc nss` |
+
+If the FreeRDP package is missing from your release or is FreeRDP 2, `--install` installs the
+Flatpak `com.freerdp.FreeRDP` instead (user-level, no root; it installs `flatpak` first if needed).
+To use the Flatpak build even where the distro has FreeRDP 3 — for example to get a newer FreeRDP
+than the distro's — run `--install --flatpak`, then pass `--flatpak` when connecting.
+
+Your user needs `sudo`. On Debian, if you set a root password during install, your user is not in
+the `sudo` group by default: `su -c "usermod -aG sudo $USER"`, then log out and back in.
 
 Make sure `~/.local/bin` is on your `PATH` (default on Ubuntu; check with `echo $PATH`).
 
@@ -83,6 +112,7 @@ desktop window opens once connected.
 | `-c`, `--comm` | Force commercial Azure. |
 | `-b`, `--gov-scope` | Request the Gov AVD resource scope (only if the token step fails). |
 | `--check` | Verify prerequisites and the gateway certificate; do not connect. |
+| `--flatpak` | Use the Flatpak FreeRDP (`com.freerdp.FreeRDP`) instead of the distro's; with `--install`, install it. |
 | `--debug` | Run FreeRDP at DEBUG level. **Logs sign-in tokens** — troubleshooting only; delete the log after. |
 | `--` | Everything after `--` is passed through to `xfreerdp3` (e.g. `/window`, `/sound`). |
 
@@ -112,10 +142,18 @@ level).
   prompts forever. The script verifies the chain + hostname with OpenSSL and pins the verified
   fingerprint. Nothing is skipped.
 - **Timing.** FreeRDP opens the gateway connection before it prompts for sign-in, and the gateway
-  drops that idle connection within a couple of minutes. The script signs in **first** (the URL is
-  deterministic) so the code is ready the instant FreeRDP asks.
+  drops that idle connection within a couple of minutes. With FreeRDP up to 3.31 the sign-in URL is
+  deterministic, so the script signs in **first** and the code is ready the instant FreeRDP asks.
+  FreeRDP **3.32+** adds a random OAuth2 `state` to that URL and rejects a redirect that doesn't
+  echo it, so there the script opens the exact URL FreeRDP prints; a warm browser session bounces
+  straight through, well inside the window.
 - **Consent.** Entra requires a one-time per-session-host consent that FreeRDP can't display; the
   script re-runs that sign-in with the consent page.
+- **Flatpak FreeRDP.** The Flathub app already has the PC/SC socket, so the smart card redirects
+  from inside the sandbox. The script adds two things at launch: read access to the `.rdpw`'s
+  directory (the app only sees `~/Downloads` by default) and the runtime's own `stdbuf`, because a
+  host-side `stdbuf` can't reach into the sandbox and FreeRDP's `Browse to:` prompt would sit in a
+  buffer. The session host's first-use certificate pin lives under `~/.var/app/com.freerdp.FreeRDP/`.
 
 Upstream, [FreeRDP PR #13329](https://github.com/FreeRDP/FreeRDP/pull/13329) will add
 `/gateway:cloud:usgov`; until it lands and ships in your distro, this script bridges the gap.
@@ -130,9 +168,14 @@ Upstream, [FreeRDP PR #13329](https://github.com/FreeRDP/FreeRDP/pull/13329) wil
 
 ## Limitations
 
-- Debian/Ubuntu-family only (uses `apt`/`dpkg`). Adapting the `--install` step to another distro is
-  straightforward.
-- The browser CAC module is set up for Chrome/Edge; Firefox is not wired up.
+- **Tested only on Zorin 18 / Ubuntu 24.04**, with both the distro's FreeRDP 3.31 and the Flatpak
+  build (3.32.1), against an Azure Government workspace. The RHEL, openSUSE and Arch `--install`
+  paths, and releases that depend on the Flatpak fallback (Ubuntu 22.04 and derivatives, Debian 12,
+  RHEL 8/9), have not been tested; reports welcome.
+- RHEL 8's default `python3` is 3.6; the script needs 3.7+ (`dnf install python3.11`, then run it
+  with that).
+- The browser CAC module is set up for native Chromium-family browsers; Firefox is not wired up,
+  and snap/Flatpak browsers can't be used (see Requirements).
 - Multi-monitor: the desktop spans all displays by default (as the `.rdpw` requests); add `-- /window`
   for a single window.
 
