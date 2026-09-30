@@ -98,6 +98,7 @@ MIN_FREERDP = (3, 31, 0)        # oldest version known to work (older 3.x may la
 FLATPAK_FREERDP = "com.freerdp.FreeRDP"
 FLATHUB = "https://flathub.org/repo/flathub.flatpakrepo"
 
+TRACE = False                                   # --debug: narrate the redirect capture loop
 CODE_MARK = "/oauth2/nativeclient?"            # every captured redirect: this, plus a code=
 CONNECTED_MARKERS = ("gdi_init_ex", "CONNECTION_STATE_ACTIVE")
 CAPTURE_TIMEOUT = 90
@@ -124,6 +125,42 @@ def detect_cloud(rdpw_text):
     if "wvd.microsoft.com" in rdpw_text:
         return "comm"
     return None
+
+
+def rdpw_tenant(rdpw_text):
+    """The workspace's Entra tenant (aadtenantid). Signing in against it, not 'common', matters
+    when the account is a guest there: 'common' issues the token from the home tenant and the
+    broker then reports E_PROXY_ORCHESTRATION_USER_NOT_AUTHORIZED."""
+    for line in rdpw_text.splitlines():
+        if line.lower().startswith("aadtenantid:s:"):
+            return line[len("aadtenantid:s:"):].strip() or None
+    return None
+
+
+def host_needs_password(rdpw_text):
+    """True when the session host takes a username/password (an AD-joined host): the workspace
+    doesn't ask for Entra sign-in at the host (enablerdsaadauth). FreeRDP then prompts for
+    Username, Domain and Password on stdin after the broker's reply — silently, as the prompts
+    have no newline — so connect() must answer them."""
+    return "enablerdsaadauth:i:1" not in rdpw_text.lower()
+
+
+def remembered_user():
+    try:
+        with open(os.path.join(_config_home(), "win-app-linux", "user")) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def remember_user(user):
+    d = os.path.join(_config_home(), "win-app-linux")
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "user"), "w") as f:
+            f.write(user + "\n")
+    except OSError:
+        pass
 
 
 def gateway_host(rdpw_text):
@@ -166,21 +203,21 @@ def verify_cert(gw):
     return fp
 
 
-def build_authz(cloud, gov_scope):
+def build_authz(cloud, gov_scope, tenant):
     """The gateway sign-in URL FreeRDP will use (deterministic), so we can sign in first."""
     authority = CLOUDS[cloud]["authority"]
     res = "www.wvd.azure.us" if gov_scope else "www.wvd.microsoft.com"
     scope = f"https%3A%2F%2F{res}%2F.default%20openid%20profile%20offline_access"
-    return (f"https://{authority}/common/oauth2/v2.0/authorize"
+    return (f"https://{authority}/{tenant or 'common'}/oauth2/v2.0/authorize"
             f"?client_id={CLIENT_ID}&response_type=code&scope={scope}&redirect_uri={REDIRECT}")
 
 
-def azure_opts(cloud, gov_scope):
-    """/azure steers FreeRDP off its commercial defaults. Commercial needs nothing."""
+def azure_opts(cloud, gov_scope, tenant):
+    """/azure steers FreeRDP off its commercial defaults and onto the workspace's tenant."""
+    parts = [f"tenantid:{tenant}", "use-tenantid:on"] if tenant else ["tenantid:common"]
     if cloud == "comm" and not gov_scope:
-        return []
-    parts = [f"ad:{CLOUDS['gov']['authority']}", "tenantid:common",
-             f"avd-access:{REDIRECT_FMT}"]
+        return ["/azure:" + ",".join(parts)] if tenant else []
+    parts += [f"ad:{CLOUDS['gov']['authority']}", f"avd-access:{REDIRECT_FMT}"]
     if gov_scope:
         parts.append("avd-scope:https%3A%2F%2Fwww.wvd.azure.us%2F.default"
                      "%20openid%20profile%20offline_access")
@@ -485,10 +522,13 @@ def resolve_display(fr):
     return display_opts(choice, mons)
 
 
-def _history_hit(since):
+def _history_hit(since, trace=False):
     best = None
+    newest = None                          # newest matching row of any age (for the trace)
+    dbs = 0
     for d in HISTORY_DIRS:
         for db in glob.glob(os.path.join(_config_home(), d, "*", "History")):
+            dbs += 1
             tmp = None
             try:
                 fd, tmp = tempfile.mkstemp(prefix="wal-hist-")
@@ -510,17 +550,30 @@ def _history_hit(since):
                         pass
             if row:
                 t = row[1] / 1e6 - 11644473600      # Chrome time (us since 1601) -> unix
+                if newest is None or t > newest:
+                    newest = t
                 if t >= since and (best is None or t > best[1]):
                     best = (row[0], t)
+    if trace and not best:
+        age = f"{time.time() - newest:.0f}s old" if newest else "none"
+        err(f"trace: {dbs} History file(s); newest redirect row: {age} (cutoff {time.time() - since:.0f}s ago)")
     return best[0] if best else None
 
 
 def _clipboard():
+    """Clipboard text, or "" — bounded to 2s: the owner answers the request, and an owner that
+    is busy or gone would otherwise make wait_for_text() block the capture loop indefinitely."""
     try:
         import gi
         gi.require_version("Gtk", "3.0")
-        from gi.repository import Gtk, Gdk
-        return (Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text() or "")
+        from gi.repository import Gtk, Gdk, GLib
+        got = []
+        loop = GLib.MainLoop()
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(
+            lambda _cb, text, _d: (got.append(text or ""), loop.quit()), None)
+        GLib.timeout_add(2000, loop.quit)
+        loop.run()
+        return got[0] if got else ""
     except Exception:
         return ""
 
@@ -538,10 +591,25 @@ def capture(url, consent=False):
     info(f"sign-in opened in {b}; waiting for the redirect (up to {CAPTURE_TIMEOUT}s)"
          + (" — click Allow if asked" if consent else ""))
     deadline = time.time() + CAPTURE_TIMEOUT
+    hinted = False
+    polls = 0
     while time.time() < deadline:
-        hit = _history_hit(since)
+        hit = _history_hit(since, trace=TRACE and polls % 5 == 4)
         if hit:
             return hit
+        polls += 1
+        if TRACE and polls % 5 == 0:
+            c = _clipboard()
+            err(f"trace: poll {polls}: clipboard {len(c)} chars"
+                f"{', has marker' if CODE_MARK in c else ''}{', has code=' if 'code=' in c else ''}"
+                f"{', same as before sign-in' if c.strip() == stale else ''}")
+        # The browser records the redirect in its history file in batches, sometimes 15-30s after
+        # the page appears; copying the address bar shortcuts the wait.
+        if not hinted and time.time() > since + 22:
+            info("still waiting — the browser saves the redirect to its history in batches. "
+                 "If it already shows a 'this is not right' / nativeclient page, copy that "
+                 "page's URL from the address bar and it will be picked up from the clipboard.")
+            hinted = True
         clip = _clipboard().strip().replace("\\", "")
         if CODE_MARK in clip and "code=" in clip and clip != stale:
             return clip
@@ -560,9 +628,12 @@ def manual_prompt(kind):
 
 # --------------------------------------------------------------------------- connect
 
-def _attempt(xcmd, gcode, consent, logf):
+def _attempt(xcmd, gcode, consent, logf, creds=None):
     """Run FreeRDP once; feed the gateway code (pre-captured, or captured now from the URL FreeRDP
-    prints), then capture any session-host sign-in. Returns (connected: bool, saw_50206: bool)."""
+    prints), then capture any session-host sign-in. Returns (connected, saw_50206, stale_gw):
+    stale_gw is True when the gateway stopped answering — FreeRDP opens its gateway connection
+    before the sign-in, and a slow sign-in (account switch, MFA) can outlive the server's idle
+    limit, so the ARM request that follows gets no response."""
     proc = subprocess.Popen(xcmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     browse = 0
@@ -580,7 +651,7 @@ def _attempt(xcmd, gcode, consent, logf):
                 saw_50206 = True
             # aad-auth-helper: FreeRDP 3.32+ probes for an optional helper, logs errors when it's
             # absent (always, in the Flatpak), then falls back to the 'Browse to:' prompt we use.
-            if "[ERROR]" in line and not any(s in line for s in ("passphrase", "aad-auth-helper")):
+            if "[ERROR]" in line and not any(s in line for s in ("passphrase", "aad-auth")):
                 errors.append(line.strip())
             if line.startswith("Browse to:"):
                 browse += 1
@@ -598,6 +669,12 @@ def _attempt(xcmd, gcode, consent, logf):
                     err("sign-in was not completed.")
                 try:                                   # an empty line makes FreeRDP give up
                     proc.stdin.write((code or "") + "\n")   # rather than wait on stdin forever
+                    if browse == 1 and code and creds:
+                        # The host's Username/Domain prompts read stdin next; queue the answers.
+                        # The Password prompt goes straight to the terminal (/dev/tty).
+                        proc.stdin.write(f"{creds[0]}\n{creds[1]}\n")
+                        info(f"session host: signing in as {creds[0] or '(no username)'} — type "
+                             "your password at the Password: prompt below (it is not echoed)")
                     proc.stdin.flush()
                 except BrokenPipeError:
                     pass
@@ -605,18 +682,41 @@ def _attempt(xcmd, gcode, consent, logf):
         proc.terminate()
         raise
     proc.wait()
-    if not connected and errors:
+    stale_gw = (any("error retrieving ARM configuration" in e for e in errors)
+                and any("http_response_recv" in e for e in errors))
+    if not connected and errors and not stale_gw:
         err("connection did not succeed; last errors:")
         for e in errors[-4:]:
             err("  " + e.split("] - ", 1)[-1][:160])
-    return connected, saw_50206
+    elif not connected and not errors:
+        err(f"FreeRDP exited (status {proc.returncode}) without reporting an error; "
+            "see the session log.")
+    return connected, saw_50206, stale_gw
 
 
-def connect(rdpw, cloud, gov_scope, extra, debug, fr, display):
+def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain=None):
     rdpw = os.path.abspath(rdpw)           # the Flatpak sees it by absolute path
-    gw = gateway_host(read_rdpw(rdpw))
+    text = read_rdpw(rdpw)
+    gw, tenant = gateway_host(text), rdpw_tenant(text)
     if not gw:
         err(f"could not find a gateway hostname in {rdpw}."); sys.exit(1)
+    creds = None
+    if host_needs_password(text) and user == "none":
+        creds = ("", "")                   # answer the prompts with nothing: the host may have
+    elif host_needs_password(text):        # registered the redirect without a username
+        if not user:
+            last = remembered_user()
+            try:
+                user = input(f"[win-app-linux] session-host username (e.g. you@company.com)"
+                             f"{f' [Enter = {last}]' if last else ''}: ").strip() or last
+            except EOFError:
+                user = last
+            if not user:
+                err("the session host needs a username; pass -u/--user."); return 1
+        remember_user(user)
+        # The host's AVD agent checks the redirect against the identity the broker registered:
+        # the Entra UPN, with domain 'AzureAD' (FreeRDP's own default), whatever the host's join.
+        creds = (user, domain or "AzureAD")
     fp = verify_cert(gw)
     info(f"gateway {gw}: certificate verified (chain + hostname); pinning sha256 {fp}")
 
@@ -628,38 +728,47 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display):
             f"/cert:tofu,fingerprint:sha256:{fp}",
             "/log-filters:com.freerdp.utils.passphrase:OFF"]
     if debug:
+        global TRACE
+        TRACE = True
         base.append("/log-level:DEBUG")
         err("WARNING: --debug logs sign-in tokens into the session log; delete it afterwards.")
     # Options after -- come last so they win; a /floatbar of the user's own replaces ours.
     if any(a.startswith("/floatbar") for a in extra):
         display = [a for a in display if not a.startswith("/floatbar")]
-    xcmd = freerdp_argv(fr, rdpw) + base + azure_opts(cloud, gov_scope) + display + extra
+    xcmd = freerdp_argv(fr, rdpw) + base + azure_opts(cloud, gov_scope, tenant) + display + extra
     info(f"using {freerdp_label(fr)}")
 
     # FreeRDP < 3.32 prints a deterministic authorize URL, so the gateway sign-in can be done
     # before it even asks. 3.32+ adds a random OAuth2 `state` to that URL and discards a redirect
     # that doesn't echo it, so there the sign-in waits for the URL FreeRDP prints (in _attempt).
     prefetch = not (fr["ver"] and fr["ver"] >= (3, 32, 0))
-    authz = build_authz(cloud, gov_scope)
+    authz = build_authz(cloud, gov_scope, tenant)
     consent = False
     with open(os.open(logpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w") as logf:
         info(f"session log: {logpath}")
         for attempt in (1, 2):
             gcode = None
-            if attempt == 2:
+            if attempt == 2 and consent:
                 info("retrying with consent...")
             if prefetch:
                 info("gateway sign-in — a browser tab is opening...")
                 gcode = capture(authz) or manual_prompt("gateway")
                 if not gcode:
                     err("gateway sign-in was not completed."); return 1
-            connected, saw_50206 = _attempt(xcmd, gcode, consent, logf)
+            connected, saw_50206, stale_gw = _attempt(xcmd, gcode, consent, logf, creds)
             if connected:
                 return 0
             if saw_50206 and attempt == 1:
                 info("this session host needs a one-time consent — retrying.")
                 consent = True
                 continue
+            if stale_gw:
+                if attempt == 1:
+                    info("the gateway dropped its connection while you were signing in — "
+                         "retrying (the sign-in is quicker now that the browser knows the account).")
+                    continue
+                err("the gateway dropped its connection during sign-in again; sign in faster, "
+                    "or make the browser remember the account so no prompts appear.")
             return 1
     return 1
 
@@ -964,6 +1073,12 @@ def main():
                        help="force Azure Government (default: detect from the file)")
     cloud.add_argument("-c", "--comm", "--commercial", action="store_const", const="comm",
                        dest="cloud", help="force commercial Azure")
+    ap.add_argument("-u", "--user", metavar="USER",
+                    help="session-host username for hosts that take a password "
+                         "(e.g. you@company.com); asked for and remembered otherwise. "
+                         "'none' sends an empty name and domain and lets Windows ask")
+    ap.add_argument("-d", "--domain", metavar="DOMAIN", default="",
+                    help="session-host domain (default: AzureAD, which AVD hosts expect)")
     ap.add_argument("-b", "--gov-scope", action="store_true",
                     help="request the Gov AVD resource scope (try only if the token step fails)")
     ap.add_argument("--debug", action="store_true",
@@ -1038,7 +1153,8 @@ def main():
 
     try:
         display = resolve_display(fr)      # asks before any sign-in clock starts
-        return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug, fr, display)
+        return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug, fr, display,
+                       args.user, args.domain)
     except KeyboardInterrupt:
         err("interrupted."); return 130
 
