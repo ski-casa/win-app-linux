@@ -8,6 +8,9 @@ the cloud is auto-detected from the .rdpw file (override with -g/--gov or -c/--c
 SETUP ONCE:
     python3 win-app-linux --install         # install deps + register the CAC module + install self
 
+GET YOUR CONNECTION FILES (no .rdpw needed yet):
+    win-app-linux --get-rdpw                # sign in, see your desktops, save the ones you pick
+
 CONNECT:
     win-app-linux ~/rpc/desktop.rdpw
     win-app-linux --rdpw ~/path/file.rdpw --gov
@@ -27,11 +30,14 @@ Security: certificate verification is always enforced. No tokens are written to 
 default log level. Use --debug only to troubleshoot (it logs sign-in tokens); delete the log after.
 """
 import argparse
+import base64
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -39,12 +45,16 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 
 if sys.version_info < (3, 7):          # subprocess capture_output/text= need 3.7 (RHEL 8 has 3.6)
     sys.exit("win-app-linux needs Python 3.7 or newer (this is %d.%d)." % sys.version_info[:2])
 
 # Bump for each release and tag the commit v<version>.
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # The AVD public client id (same in commercial and government).
 CLIENT_ID = "a85cf173-4192-42f8-81fa-777a763e6e2c"
@@ -55,8 +65,10 @@ REDIRECT = "https%3A%2F%2Flogin.microsoftonline.com%2Fcommon%2Foauth2%2Fnativecl
 REDIRECT_FMT = "https%%3A%%2F%%2Flogin.microsoftonline.com%%2Fcommon%%2Foauth2%%2Fnativeclient"
 
 CLOUDS = {
-    "gov":  {"authority": "login.microsoftonline.us",  "gw_suffix": "wvd.azure.us"},
-    "comm": {"authority": "login.microsoftonline.com", "gw_suffix": "wvd.microsoft.com"},
+    "gov":  {"authority": "login.microsoftonline.us",  "gw_suffix": "wvd.azure.us",
+             "feed_res": ("www.wvd.azure.us", "www.wvd.microsoft.com")},
+    "comm": {"authority": "login.microsoftonline.com", "gw_suffix": "wvd.microsoft.com",
+             "feed_res": ("www.wvd.microsoft.com",)},
 }
 
 # Per package family: how to query/install packages, the FreeRDP 3 package, and the rest
@@ -130,6 +142,14 @@ def detect_cloud(rdpw_text):
     if "wvd.microsoft.com" in rdpw_text:
         return "comm"
     return None
+
+
+def remote_app(rdpw_text):
+    """The app's name if this file opens a single published app (RemoteApp), else None."""
+    if not re.search(r"^remoteapplicationmode:i:1\s*$", rdpw_text, re.M | re.I):
+        return None
+    m = re.search(r"^remoteapplicationname:s:(.+)$", rdpw_text, re.M | re.I)
+    return m.group(1).strip() if m else "unnamed"
 
 
 def rdpw_tenant(rdpw_text):
@@ -991,6 +1011,259 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
     return 1
 
 
+# --------------------------------------------------------------------------- workspace feed
+#
+# The feed Microsoft's own clients read: a discovery document lists the workspaces assigned to the
+# signed-in person, each workspace lists its desktops and apps, and each of those links to its
+# connection file. Not a documented public API, and an organization can refuse it to unmanaged
+# devices, so downloading the file from the web client stays the fallback.
+
+FEED_CLIENT = "com.microsoft.rdc.html/2.0.79.2 rdhtml-sdk/2.0.4"   # refused without a known client
+
+
+class FeedError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):     # urllib would send the token along to the new address
+        return None
+
+
+def _http(url, headers=None, form=None):
+    """(status, body bytes) of an HTTPS request; certificates are verified by default."""
+    data = urllib.parse.urlencode(form).encode() if form else None
+    req = urllib.request.Request(url, data=data, headers={
+        "User-Agent": f"win-app-linux/{VERSION}", **(headers or {})})
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as r:
+            return r.status, r.read(16 << 20)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(1 << 20)
+    except OSError as e:                   # includes URLError, timeouts and TLS failures
+        raise FeedError(f"could not reach {urllib.parse.urlsplit(url).hostname} ({e})")
+
+
+def _b64url(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def _redeem(cloud, tenant, form):
+    status, body = _http(f"https://{CLOUDS[cloud]['authority']}/{tenant}/oauth2/v2.0/token",
+                         form={"client_id": CLIENT_ID, **form})
+    try:
+        reply = json.loads(body)
+    except ValueError:
+        reply = {}
+    if status != 200 or "access_token" not in reply:
+        why = str(reply.get("error_description") or f"HTTP {status}").splitlines()[0]
+        raise FeedError(f"sign-in was refused: {why[:300]}")
+    return reply
+
+
+def feed_sign_in(cloud, tenant):
+    """Sign in in the browser; returns the token reply, which is only ever kept in memory."""
+    verifier, state = _b64url(os.urandom(32)), _b64url(os.urandom(16))
+    scope = f"https://{CLOUDS[cloud]['feed_res'][0]}/.default openid profile offline_access"
+    redirect = urllib.parse.unquote(REDIRECT)
+    # select_account: with several organizations signed in, the browser would pick one silently.
+    url = (f"https://{CLOUDS[cloud]['authority']}/{tenant}/oauth2/v2.0/authorize?"
+           + urllib.parse.urlencode({
+               "client_id": CLIENT_ID, "response_type": "code", "scope": scope,
+               "redirect_uri": redirect, "state": state, "prompt": "select_account",
+               "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
+               "code_challenge_method": "S256"}, quote_via=urllib.parse.quote))
+    landed = capture(url) or manual_prompt("workspace")
+    if not landed:
+        raise FeedError("sign-in was not completed")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(landed).query)
+    if query.get("state") != [state] or not query.get("code"):
+        raise FeedError("that redirect belongs to a different sign-in; run it again")
+    return _redeem(cloud, tenant, {"grant_type": "authorization_code", "code": query["code"][0],
+                                   "redirect_uri": redirect, "scope": scope,
+                                   "code_verifier": verifier})
+
+
+def _feed_get(cloud, url, token, accept="*/*"):
+    """Fetch from the feed service. The token goes nowhere but the cloud's own AVD hosts."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not (u.hostname or "").endswith("." + CLOUDS[cloud]["gw_suffix"]):
+        raise FeedError(f"the feed pointed to an unexpected address ({u.hostname}); not using it")
+    status, body = _http(url, {"Authorization": f"Bearer {token}", "Accept": accept,
+                               "X-MS-User-Agent": FEED_CLIENT})
+    if status != 200:
+        text = re.sub(r"\s+", " ", body.decode("utf-8", "replace")).strip()
+        raise FeedError(f"the workspace feed answered HTTP {status}"
+                        + (f": {text[:200]}" if text else ""), status)
+    return body
+
+
+def _elements(body, name):
+    """All elements with this name, whatever their XML namespace."""
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        raise FeedError("the workspace feed sent something that isn't XML")
+    return [e for e in root.iter() if e.tag.split("}")[-1] == name]
+
+
+def read_feed(cloud, token):
+    """The desktops and apps assigned to this person: dicts of title, type, workspace and url."""
+    start = f"https://rdweb.{CLOUDS[cloud]['gw_suffix']}/api/arm/feeddiscovery"
+    found = []
+    for ws in _elements(_feed_get(cloud, start, token,
+                                  "application/x-msts-radc-discovery+xml,text/xml"),
+                        "TenantFeedURL"):
+        name = ws.get("WorkspaceName") or ws.get("TenantDisplayName") or "workspace"
+        try:
+            feed_url = urllib.parse.urljoin(start, ws.get("FeedURL") or "")
+            body = _feed_get(cloud, feed_url, token,
+                             "application/x-msts-radc+xml;radc_schema_version=2.0,text/xml")
+            for res in _elements(body, "Resource"):
+                link = next((e.get("URL") for e in res.iter()
+                             if e.tag.split("}")[-1] == "ResourceFile" and e.get("URL")), None)
+                if link:
+                    found.append({"title": res.get("Title") or "desktop", "workspace": name,
+                                  "type": res.get("Type") or "",
+                                  "url": urllib.parse.urljoin(feed_url, link)})
+        except FeedError as e:             # one bad workspace shouldn't hide the others
+            err(f"skipping workspace {name}: {e}")
+    return found
+
+
+def _saved_dir():
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(data, "win-app-linux")
+
+
+def _slug(text):
+    """Text as a file name part: words joined by hyphens, no spaces."""
+    return re.sub(r"[^\w.]+", "-", text).strip("-._")
+
+
+def file_name(item, items, org):
+    """mantech.com + 'Windows 11 Desktop' -> mantech-Windows-11-Desktop.rdpw. The workspace is
+    added when two entries would otherwise share a name."""
+    company = "" if re.fullmatch(r"[0-9a-fA-F-]{36}", org) else org.rpartition(".")[0]
+    parts = [company, item["title"]]
+    if sum(_slug(i["title"]).lower() == _slug(item["title"]).lower() for i in items) > 1:
+        parts.append(item["workspace"])
+    return ("-".join(filter(None, map(_slug, parts)))[:120] or "desktop") + ".rdpw"
+
+
+def save_connection(name, body):
+    """Write a connection file, readable only by this user; returns its path."""
+    os.makedirs(_saved_dir(), mode=0o700, exist_ok=True)
+    path = os.path.join(_saved_dir(), name)
+    fd, tmp = tempfile.mkstemp(dir=_saved_dir())           # mkstemp files are 0600
+    with os.fdopen(fd, "wb") as f:
+        f.write(body)
+    os.replace(tmp, path)
+    return path
+
+
+def org_cloud(org):
+    """'gov' or 'comm' for an organization's domain (or tenant id), from Microsoft's public sign-in
+    metadata; None if there is no such organization."""
+    status, body = _http(f"https://{CLOUDS['comm']['authority']}/{urllib.parse.quote(org, safe='')}"
+                         "/v2.0/.well-known/openid-configuration")
+    if status in (400, 404):
+        return None
+    try:
+        host = json.loads(body).get("cloud_instance_name")
+    except (ValueError, AttributeError):
+        host = None
+    cloud = {"microsoftonline.us": "gov", "microsoftonline.com": "comm"}.get(host)
+    if status != 200 or not cloud:
+        raise FeedError(f"could not tell which cloud {org} is in; pass -g or -c")
+    return cloud
+
+
+def choose_org(org, cloud):
+    """(domain, cloud) to sign in to, asking for the domain unless --tenant gave it."""
+    given = org
+    while True:
+        text = given or input("[win-app-linux] Your work email or company domain "
+                              "(e.g. company.com): ")
+        org = text.strip().rpartition("@")[2].lower()
+        if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*", org):
+            found = cloud or org_cloud(org)
+            if found:
+                return org, found
+        problem = f"no Microsoft organization found for '{org}'"
+        if given:
+            raise FeedError(problem)
+        err(problem + "; check the spelling")
+
+
+def ask_items(n):
+    """Indexes of the entries to save; empty for none."""
+    while True:
+        t = input(f"[win-app-linux] Save which? 1-{n} (e.g. 1,2), a = all "
+                  "[Enter = none]: ").strip().lower()
+        if t in ("a", "all"):
+            return list(range(n))
+        parts = [p for p in re.split(r"[\s,]+", t) if p]
+        if all(p.isdigit() and 1 <= int(p) <= n for p in parts):
+            return sorted({int(p) - 1 for p in parts})
+        err(f"type numbers from 1 to {n}")
+
+
+def get_rdpw(cloud, tenant):
+    """Sign in, list what's assigned to this person, and save the chosen connection files."""
+    if not _interactive():
+        err("--get-rdpw asks questions; run it in a terminal."); return 1
+    try:
+        tenant, cloud = choose_org(tenant, cloud)
+        info(f"{tenant}: {'Azure Government' if cloud == 'gov' else 'commercial Azure'}")
+        info("workspace sign-in — a browser tab is opening; pick the account for this workspace...")
+        reply = feed_sign_in(cloud, tenant)
+        token = reply["access_token"]
+        try:
+            items = read_feed(cloud, token)
+        except FeedError as e:
+            if e.status != 401 or not reply.get("refresh_token") or cloud != "gov":
+                raise
+            # Government tenants differ in which AVD resource name they issue tokens for.
+            token = _redeem(cloud, tenant, {
+                "grant_type": "refresh_token", "refresh_token": reply["refresh_token"],
+                "scope": f"https://{CLOUDS[cloud]['feed_res'][1]}/.default"})["access_token"]
+            items = read_feed(cloud, token)
+        if not items:
+            err("no desktops or apps are assigned to that account here. Check the account; if "
+                "another organization owns the workspace, enter its domain instead of yours.")
+            return 1
+        items.sort(key=lambda i: i["type"] == "RemoteApp")  # desktops first
+        for n, i in enumerate(items, 1):
+            kind = "  (one app, not a desktop)" if i["type"] == "RemoteApp" else ""
+            print(f"    {n}  {i['title']}{kind}  —  {i['workspace']}")
+        failed = False
+        for k in ask_items(len(items)):
+            try:
+                body = _feed_get(cloud, items[k]["url"], token)
+                if b"full address" not in body.replace(b"\0", b"").lower():
+                    raise FeedError("the server sent something that isn't a connection file")
+                if body[:2] in (b"\xff\xfe", b"\xfe\xff"):     # read_rdpw expects UTF-8
+                    body = body.decode("utf-16", "replace").encode()
+                path = save_connection(file_name(items[k], items, tenant), body)
+            except FeedError as e:
+                err(f"{items[k]['title']}: {e}")
+                failed = True
+                continue
+            info(f"saved. Connect with:  win-app-linux {shlex.quote(path)}")
+        return 1 if failed else 0
+    except (FeedError, OSError) as e:
+        err(f"{e}.")
+        err("if your organization blocks this, download the file from the web client instead "
+            "(see the README).")
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print()
+        err("interrupted."); return 130
+
+
 # --------------------------------------------------------------------------- install
 
 def pkg_family():
@@ -1286,6 +1559,12 @@ def main():
                     help="install dependencies + CAC module and install this launcher")
     ap.add_argument("--check", action="store_true",
                     help="verify prerequisites (and the gateway cert if a file is given); no connect")
+    ap.add_argument("--get-rdpw", action="store_true",
+                    help="sign in, list the desktops assigned to you, and save the connection "
+                         "files you pick; needs no .rdpw file")
+    ap.add_argument("--tenant", metavar="TENANT",
+                    help="with --get-rdpw: the organization that owns the workspace (e.g. "
+                         "company.com); asked for otherwise")
     cloud = ap.add_mutually_exclusive_group()
     cloud.add_argument("-g", "--gov", action="store_const", const="gov", dest="cloud",
                        help="force Azure Government (default: detect from the file)")
@@ -1313,6 +1592,9 @@ def main():
 
     if args.install:
         return do_install(args.flatpak)
+
+    if args.get_rdpw:
+        return get_rdpw(args.cloud, args.tenant)
 
     rdpw = args.rdpw_opt or args.rdpw
 
@@ -1360,7 +1642,7 @@ def main():
         return 0
 
     if not rdpw:
-        ap.error("a .rdpw file is required (or use --install / --check)")
+        ap.error("a .rdpw file is required; run  win-app-linux --get-rdpw  to get one")
     if not os.path.isfile(rdpw):
         err(f"file not found: {rdpw}"); return 1
 
@@ -1383,7 +1665,11 @@ def main():
         return 1
 
     try:
-        display = resolve_display(fr)      # asks before any sign-in clock starts
+        app = remote_app(read_rdpw(rdpw))
+        if app:                            # its windows open on their own: no monitors to choose
+            info(f"this file opens one app ({app}), not a desktop. For a desktop, pick one from  "
+                 "win-app-linux --get-rdpw")
+        display = ([], None) if app else resolve_display(fr)   # asks before any sign-in starts
         return connect(rdpw, cloud_sel, args.gov_scope, extra, args.debug, fr, display,
                        args.user, args.domain)
     except KeyboardInterrupt:

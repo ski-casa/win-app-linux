@@ -82,6 +82,21 @@ Make sure `~/.local/bin` is on your `PATH` (default on Ubuntu; check with `echo 
 
 ## Get your workspace file (`.rdpw`)
 
+```bash
+win-app-linux --get-rdpw
+```
+
+You need no file to start. Enter your work email or company domain (only the domain is used, to look
+up whether it is in Azure Government or commercial Azure), then sign in when the browser opens. If
+another organization owns the workspace, enter its domain instead.
+
+The launcher lists the desktops and apps assigned to you, saves the ones you choose under
+`~/.local/share/win-app-linux/` with names like `company-Windows-11-Desktop.rdpw`, and prints the
+command to connect. The sign-in token is kept in memory only.
+
+This reads the same feed as Microsoft's own clients, which isn't a documented public API, and some
+organizations refuse it to unmanaged devices. In that case, get the file from the web client:
+
 1. In Chrome, open your AVD web client (e.g. `https://rdweb.wvd.azure.us/arm/webclient/index.html`
    for Gov, or `https://client.wvd.microsoft.com/arm/webclient/index.html` for commercial) and sign
    in with your CAC.
@@ -145,6 +160,8 @@ launcher, it uses your last answer without asking.
 |---|---|
 | `--install`, `--build` | Install dependencies + CAC module and install the launcher. |
 | `--rdpw`, `--rdpfile FILE` | The `.rdpw` workspace file (or pass it positionally). |
+| `--get-rdpw` | Sign in, list the desktops assigned to you, and save the connection files you pick. |
+| `--tenant TENANT` | With `--get-rdpw`: the organization that owns the workspace (e.g. `company.com`); asked for otherwise. |
 | `-g`, `--gov` | Force Azure Government (default: auto-detect from the file). |
 | `-c`, `--comm` | Force commercial Azure. |
 | `-u`, `--user USER` | Session-host username, for hosts that ask for a password: `DOMAIN\name` or `you@company.com`. Asked for and remembered if omitted; `none` sends an empty name. |
