@@ -27,6 +27,7 @@ Security: certificate verification is always enforced. No tokens are written to 
 default log level. Use --debug only to troubleshoot (it logs sign-in tokens); delete the log after.
 """
 import argparse
+import ctypes
 import glob
 import json
 import os
@@ -36,6 +37,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 if sys.version_info < (3, 7):          # subprocess capture_output/text= need 3.7 (RHEL 8 has 3.6)
@@ -511,15 +513,183 @@ def display_opts(choice, mons):
 
 def resolve_display(fr):
     """Decide how this session is displayed (asking, when there's a terminal to ask in);
-    returns the FreeRDP options."""
+    returns the FreeRDP options and the chosen monitors (None unless specific ones were picked)."""
     mons = list_monitors(fr)
     if not mons:
         info("couldn't read the monitor layout; using the workspace's own display setting.")
-        return display_opts("all", mons)
+        return display_opts("all", mons), None
     choice = ask_display(mons)
     info(f"display: {describe_choice(choice, mons)} — Ctrl+Alt+Enter switches between "
          "full screen and a window")
-    return display_opts(choice, mons)
+    chosen = [m for m in mons if m["num"] in choice] if isinstance(choice, list) else None
+    return display_opts(choice, mons), chosen
+
+
+# --------------------------------------------------------------------------- full-screen placement
+#
+# To cover several monitors, FreeRDP names the ones at the edges by XRandR index, but window
+# managers read those numbers as Xinerama indices (as the EWMH spec says). The two orders can
+# differ, e.g. with DisplayLink docks, and then the window covers the wrong monitors, with smart
+# sizing stretching the desktop over them. FreeRDP has no option for this, so we watch its window
+# and, when full screen doesn't match the choice, send the request again with the right indices.
+
+class _ScreenInfo(ctypes.Structure):
+    _fields_ = [("n", ctypes.c_int), ("x", ctypes.c_short), ("y", ctypes.c_short),
+                ("w", ctypes.c_short), ("h", ctypes.c_short)]
+
+
+class _ClientMessage(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
+                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong), ("format", ctypes.c_int),
+                ("data", ctypes.c_long * 5),
+                ("pad", ctypes.c_long * 24)]           # XSendEvent reads a whole XEvent
+
+
+# Xlib's default handler exits the process; a window closing under us must not do that.
+_ignore_x_error = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(
+    lambda display, event: 0)
+
+
+def bounds(mons):
+    """(x, y, w, h) of the rectangle around these monitors."""
+    x, y = min(m["x"] for m in mons), min(m["y"] for m in mons)
+    return (x, y, max(m["x"] + m["w"] for m in mons) - x,
+            max(m["y"] + m["h"] for m in mons) - y)
+
+
+def edge_indices(chosen, screens):
+    """The Xinerama indices of the chosen monitors at the top, bottom, left and right edges, or
+    None if a monitor isn't listed. `screens` is [(x, y, w, h), ...] in Xinerama order."""
+    try:
+        idx = {m["num"]: screens.index((m["x"], m["y"], m["w"], m["h"])) for m in chosen}
+    except ValueError:
+        return None
+    edges = (min(chosen, key=lambda m: m["y"]), max(chosen, key=lambda m: m["y"] + m["h"]),
+             min(chosen, key=lambda m: m["x"]), max(chosen, key=lambda m: m["x"] + m["w"]))
+    return [idx[m["num"]] for m in edges]
+
+
+class _X:
+    """The few Xlib calls the watcher needs. Raises OSError if X or its libraries are missing."""
+
+    def __init__(self):
+        c_ulong, c_int, ptr = ctypes.c_ulong, ctypes.c_int, ctypes.c_void_p
+        self.x = x = ctypes.CDLL("libX11.so.6")
+        self.xin = ctypes.CDLL("libXinerama.so.1")
+        x.XOpenDisplay.restype = ptr
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XCloseDisplay.argtypes = [ptr]
+        x.XDefaultRootWindow.restype = c_ulong
+        x.XDefaultRootWindow.argtypes = [ptr]
+        x.XInternAtom.restype = c_ulong
+        x.XInternAtom.argtypes = [ptr, ctypes.c_char_p, c_int]
+        x.XFree.argtypes = [ptr]
+        x.XSync.argtypes = [ptr, c_int]
+        x.XGetWindowProperty.argtypes = [ptr, c_ulong, c_ulong, ctypes.c_long, ctypes.c_long,
+                                         c_int, c_ulong] + [ptr] * 5
+        x.XGetGeometry.argtypes = [ptr, c_ulong] + [ptr] * 7
+        x.XTranslateCoordinates.argtypes = [ptr, c_ulong, c_ulong, c_int, c_int] + [ptr] * 3
+        x.XSendEvent.argtypes = [ptr, c_ulong, c_int, ctypes.c_long, ptr]
+        self.xin.XineramaQueryScreens.restype = ctypes.POINTER(_ScreenInfo)
+        self.xin.XineramaQueryScreens.argtypes = [ptr, ptr]
+        x.XSetErrorHandler(_ignore_x_error)
+        self.d = x.XOpenDisplay(None)
+        if not self.d:
+            raise OSError("no X display")
+        self.root = x.XDefaultRootWindow(self.d)
+
+    def close(self):
+        self.x.XCloseDisplay(self.d)
+
+    def atom(self, name):
+        return self.x.XInternAtom(self.d, name.encode(), 0)
+
+    def prop(self, win, name):
+        """A window property: bytes for text, a list of ints for atoms/windows; empty if unset."""
+        typ, fmt = ctypes.c_ulong(), ctypes.c_int()
+        n, left, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        if self.x.XGetWindowProperty(self.d, win, self.atom(name), 0, 4096, 0, 0,
+                                     *map(ctypes.byref, (typ, fmt, n, left, data))) or not data:
+            return b""
+        try:
+            if fmt.value == 32:                        # Xlib hands 32-bit items over as longs
+                return list(ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[:n.value])
+            return ctypes.string_at(data, n.value)
+        finally:
+            self.x.XFree(data)
+
+    def freerdp_windows(self):
+        return [w for w in self.prop(self.root, "_NET_CLIENT_LIST")
+                if self.prop(w, "WM_CLASS")[:9] == b"xfreerdp\0"]
+
+    def is_fullscreen(self, win):
+        return self.atom("_NET_WM_STATE_FULLSCREEN") in self.prop(win, "_NET_WM_STATE")
+
+    def geometry(self, win):
+        """(x, y, w, h) on the whole desktop, or None if the window is gone."""
+        r, c = ctypes.c_ulong(), ctypes.c_ulong()
+        x, y = ctypes.c_int(), ctypes.c_int()
+        w, h, border, depth = (ctypes.c_uint() for _ in range(4))
+        ref = ctypes.byref
+        if not self.x.XGetGeometry(self.d, win, ref(r), ref(x), ref(y), ref(w), ref(h),
+                                   ref(border), ref(depth)):
+            return None
+        if not self.x.XTranslateCoordinates(self.d, win, self.root, 0, 0, ref(x), ref(y), ref(c)):
+            return None
+        return x.value, y.value, w.value, h.value
+
+    def screens(self):
+        n = ctypes.c_int()
+        info_ = self.xin.XineramaQueryScreens(self.d, ctypes.byref(n))
+        if not info_:
+            return []
+        try:
+            return [(s.x, s.y, s.w, s.h) for s in info_[:n.value]]
+        finally:
+            self.x.XFree(info_)
+
+    def cover(self, win, edges):
+        """Ask the window manager to spread a full-screen window over these monitors."""
+        ev = _ClientMessage(type=33, window=win, format=32,             # 33 = ClientMessage
+                            message_type=self.atom("_NET_WM_FULLSCREEN_MONITORS"))
+        ev.data[:] = edges + [1]                                        # 1 = from an application
+        self.x.XSendEvent(self.d, self.root, 0, 0x180000, ctypes.byref(ev))  # Substructure masks
+        self.x.XSync(self.d, 0)
+
+
+def keep_on_monitors(chosen, stop, poll=0.5):
+    """Keep the FreeRDP window that opens next on the chosen monitors whenever it is full screen,
+    until `stop` is set. Runs in the background; does nothing where X can't be reached."""
+    try:
+        x = _X()
+    except (OSError, AttributeError):
+        return None
+    before = set(x.freerdp_windows())      # other sessions already open: not ours to move
+    want = bounds(chosen)
+
+    def watch():
+        win, tries = None, 0
+        while not stop.wait(poll):
+            if win is None:
+                win = next((w for w in x.freerdp_windows() if w not in before), None)
+                if win is None:
+                    continue
+            at = x.geometry(win)
+            if at is None:                 # closed; a reconnect opens a new one
+                win = None
+            elif at == want or not x.is_fullscreen(win):
+                tries = 0
+            elif tries < 5:                # a window manager that won't comply is left alone
+                tries += 1
+                edges = edge_indices(chosen, x.screens())
+                if edges:
+                    x.cover(win, edges)
+        x.close()
+
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    return t
 
 
 def _history_hit(since, trace=False):
@@ -628,12 +798,15 @@ def manual_prompt(kind):
 
 # --------------------------------------------------------------------------- connect
 
-def _attempt(xcmd, gcode, consent, logf, creds=None):
+def _attempt(xcmd, gcode, consent, logf, creds=None, chosen=None):
     """Run FreeRDP once; feed the gateway code (pre-captured, or captured now from the URL FreeRDP
     prints), then capture any session-host sign-in. Returns (connected, saw_50206, stale_gw):
     stale_gw is True when the gateway stopped answering — FreeRDP opens its gateway connection
     before the sign-in, and a slow sign-in (account switch, MFA) can outlive the server's idle
-    limit, so the ARM request that follows gets no response."""
+    limit, so the ARM request that follows gets no response. `chosen` is the monitors the window
+    should cover in full screen, if specific ones were picked."""
+    stop = threading.Event()
+    watcher = keep_on_monitors(chosen, stop) if chosen else None
     proc = subprocess.Popen(xcmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, bufsize=1)
     browse = 0
@@ -681,6 +854,10 @@ def _attempt(xcmd, gcode, consent, logf, creds=None):
     except KeyboardInterrupt:
         proc.terminate()
         raise
+    finally:
+        stop.set()
+        if watcher:
+            watcher.join(2)
     proc.wait()
     stale_gw = (any("error retrieving ARM configuration" in e for e in errors)
                 and any("http_response_recv" in e for e in errors))
@@ -732,6 +909,10 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
         TRACE = True
         base.append("/log-level:DEBUG")
         err("WARNING: --debug logs sign-in tokens into the session log; delete it afterwards.")
+    display, chosen = display
+    # Monitor options of the user's own (after --) replace the choice, so don't enforce it.
+    if any(re.match(r"[/+-](monitors|multimon|span|f|size|w|h|workarea)\b", a) for a in extra):
+        chosen = None
     # Options after -- come last so they win; a /floatbar of the user's own replaces ours.
     if any(a.startswith("/floatbar") for a in extra):
         display = [a for a in display if not a.startswith("/floatbar")]
@@ -755,7 +936,8 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
                 gcode = capture(authz) or manual_prompt("gateway")
                 if not gcode:
                     err("gateway sign-in was not completed."); return 1
-            connected, saw_50206, stale_gw = _attempt(xcmd, gcode, consent, logf, creds)
+            connected, saw_50206, stale_gw = _attempt(xcmd, gcode, consent, logf, creds,
+                                                       chosen)
             if connected:
                 return 0
             if saw_50206 and attempt == 1:

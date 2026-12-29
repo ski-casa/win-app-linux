@@ -222,6 +222,10 @@ Upstream, [FreeRDP PR #13329](https://github.com/FreeRDP/FreeRDP/pull/13329) wil
   open the desktop — fail at the session host with `RDSTLS_RESULT_LOGON_FAILURE`. FreeRDP (3.32 and
   current master) sends the broker's credential blob there instead of the password you type; this
   needs a FreeRDP change.
+- FreeRDP can name the wrong monitors to the window manager when the X server lists them in two
+  different orders (seen with a DisplayLink dock), which spread a two-monitor session over all
+  four. The launcher watches for this and corrects the window within about half a second of
+  entering full screen. It needs `libX11` and `libXinerama`; without them the window is left alone.
 - The monitor choice has been tested on one layout (four monitors, 2×2) with the distro's FreeRDP;
   other layouts are covered by the map and numbering tests only.
 
