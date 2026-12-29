@@ -153,11 +153,13 @@ launcher, it uses your last answer without asking.
 | `--check` | Verify prerequisites and the gateway certificate, and show your monitors; do not connect. |
 | `--freerdp PATH` | Use this `xfreerdp` binary (e.g. a build from source). |
 | `--flatpak` | Use the Flatpak FreeRDP (`com.freerdp.FreeRDP`) instead of the distro's; with `--install`, install it. |
+| `--version` | Show the version and which copy of the script is running. |
 | `--debug` | Run FreeRDP at DEBUG level and trace the redirect capture. **Logs sign-in tokens** — troubleshooting only; delete the log after. |
 | `--` | Everything after `--` is passed through to FreeRDP (e.g. `/sound`). |
 
 The session's FreeRDP output is saved under `~/.cache/win-app-linux/` (no secrets at the default log
-level).
+level). Each log starts with the launcher and FreeRDP versions; include that line when reporting a
+problem.
 
 ## Troubleshooting
 

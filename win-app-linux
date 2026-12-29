@@ -43,6 +43,9 @@ import time
 if sys.version_info < (3, 7):          # subprocess capture_output/text= need 3.7 (RHEL 8 has 3.6)
     sys.exit("win-app-linux needs Python 3.7 or newer (this is %d.%d)." % sys.version_info[:2])
 
+# Bump for each release and tag the commit v<version>.
+VERSION = "1.0.0"
+
 # The AVD public client id (same in commercial and government).
 CLIENT_ID = "a85cf173-4192-42f8-81fa-777a763e6e2c"
 # The ONLY OAuth redirect registered for that client is the commercial nativeclient URI, so it is
@@ -957,6 +960,9 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
     consent = False
     with open(os.open(logpath, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "w") as logf:
         info(f"session log: {logpath}")
+        logf.write(f"win-app-linux {VERSION} ({os.path.realpath(__file__)}), "
+                   f"{freerdp_label(fr)}\n")
+        logf.flush()
         for attempt in (1, 2):
             gcode = None
             if attempt == 2 and consent:
@@ -1293,6 +1299,8 @@ def main():
                     help="session-host domain, if not given as DOMAIN\\name (default: none)")
     ap.add_argument("-b", "--gov-scope", action="store_true",
                     help="request the Gov AVD resource scope (try only if the token step fails)")
+    ap.add_argument("--version", action="version",      # the path tells copies apart
+                    version=f"win-app-linux {VERSION} ({os.path.realpath(__file__)})")
     ap.add_argument("--debug", action="store_true",
                     help="run FreeRDP at DEBUG level (logs tokens — troubleshooting only)")
     ap.add_argument("--freerdp", metavar="PATH",
