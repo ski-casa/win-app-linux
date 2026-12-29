@@ -147,10 +147,11 @@ launcher, it uses your last answer without asking.
 | `--rdpw`, `--rdpfile FILE` | The `.rdpw` workspace file (or pass it positionally). |
 | `-g`, `--gov` | Force Azure Government (default: auto-detect from the file). |
 | `-c`, `--comm` | Force commercial Azure. |
-| `-u`, `--user USER` | Session-host username, for hosts that ask for a password (e.g. `you@company.com`). Asked for once and remembered if omitted; `none` sends an empty name. |
-| `-d`, `--domain DOMAIN` | Session-host domain for those hosts (default `AzureAD`). |
+| `-u`, `--user USER` | Session-host username, for hosts that ask for a password: `DOMAIN\name` or `you@company.com`. Asked for and remembered if omitted; `none` sends an empty name. |
+| `-d`, `--domain DOMAIN` | Session-host domain, if not given as `DOMAIN\name` (default: none). |
 | `-b`, `--gov-scope` | Request the Gov AVD resource scope (only if the broker rejects the default token). |
 | `--check` | Verify prerequisites and the gateway certificate, and show your monitors; do not connect. |
+| `--freerdp PATH` | Use this `xfreerdp` binary (e.g. a build from source). |
 | `--flatpak` | Use the Flatpak FreeRDP (`com.freerdp.FreeRDP`) instead of the distro's; with `--install`, install it. |
 | `--debug` | Run FreeRDP at DEBUG level and trace the redirect capture. **Logs sign-in tokens** — troubleshooting only; delete the log after. |
 | `--` | Everything after `--` is passed through to FreeRDP (e.g. `/sound`). |
@@ -169,7 +170,7 @@ level).
 | `sign-in ... waiting for the redirect` times out | Browser didn't reach the blank redirect page. | Finish the sign-in; on the blank page press **Ctrl+L, Ctrl+C**, or paste the URL at the prompt. |
 | `E_PROXY_ORCHESTRATION_USER_NOT_AUTHORIZED` | Token came from the wrong tenant, or you aren't assigned to the host pool. | The launcher signs in to the `.rdpw`'s tenant; if it persists, ask your AVD admins about the assignment. |
 | `the gateway dropped its connection while you were signing in` | Sign-in (account picker, MFA) outlasted the gateway's idle limit. | It retries once automatically; the second sign-in is quicker. |
-| `RDSTLS_RESULT_LOGON_FAILURE` after the `Password:` prompt | The host pool has no single sign-on for third-party clients (the web client asks for your password a second time). FreeRDP can't complete that logon yet. | Use the web client for now; see Limitations. |
+| `RDSTLS_RESULT_LOGON_FAILURE` | The session host rejected the username, domain or password. | Give the name in the form the web client accepts, `DOMAIN\name` or `you@company.com`. Don't retry blindly: wrong passwords can lock the account. |
 | `ERRINFO_RPC_INITIATED_DISCONNECT` a minute after connecting | The **server** ended the session (host quarantined, or another client took over). | Not a client issue. |
 
 ## How it works (why each step is needed)
@@ -219,9 +220,9 @@ Upstream, [FreeRDP PR #13329](https://github.com/FreeRDP/FreeRDP/pull/13329) wil
 - The browser CAC module is set up for native Chromium-family browsers; Firefox is not wired up,
   and snap/Flatpak browsers can't be used (see Requirements).
 - Host pools without single sign-on — where the web client asks for your password again when you
-  open the desktop — fail at the session host with `RDSTLS_RESULT_LOGON_FAILURE`. FreeRDP (3.32 and
-  current master) sends the broker's credential blob there instead of the password you type; this
-  needs a FreeRDP change.
+  open the desktop — have been tested on one pool. The launcher asks for that password and passes
+  it to FreeRDP. It also always sets the domain itself, because FreeRDP otherwise pre-fills
+  `AzureAD` and appends the domain you give to it (seen in 3.30 and 3.33.1).
 - FreeRDP can name the wrong monitors to the window manager when the X server lists them in two
   different orders (seen with a DisplayLink dock), which spread a two-monitor session over all
   four. The launcher watches for this and corrects the window within about half a second of

@@ -147,6 +147,15 @@ def host_needs_password(rdpw_text):
     return "enablerdsaadauth:i:1" not in rdpw_text.lower()
 
 
+def split_user(user, domain=""):
+    """(username, domain) from what the user gave: DOMAIN\\name is split unless a domain was given
+    separately; name@company.com stays whole, with no domain."""
+    if "\\" in user:
+        prefix, user = user.split("\\", 1)
+        domain = domain or prefix
+    return user, domain
+
+
 def remembered_user():
     try:
         with open(os.path.join(_config_home(), "win-app-linux", "user")) as f:
@@ -844,9 +853,12 @@ def _attempt(xcmd, gcode, consent, logf, creds=None, chosen=None):
                     proc.stdin.write((code or "") + "\n")   # rather than wait on stdin forever
                     if browse == 1 and code and creds:
                         # The host's Username/Domain/Password prompts read stdin next (in that
-                        # order, all from stdin with /from-stdin); queue the answers.
-                        proc.stdin.write(f"{creds[0]}\n{creds[1]}\n{creds[2]}\n")
-                        info(f"session host: signing in as {creds[0] or '(no username)'}")
+                        # order, all from stdin with /from-stdin); queue the answers. The domain
+                        # answer must be empty: FreeRDP appends it to the one it already has
+                        # (/d:, see connect) instead of replacing it.
+                        proc.stdin.write(f"{creds[0]}\n\n{creds[2]}\n")
+                        info(f"session host: signing in as {creds[0] or '(no username)'}"
+                             + (f", domain {creds[1]}" if creds[1] else ", no domain"))
                     proc.stdin.flush()
                 except BrokenPipeError:
                     pass
@@ -864,6 +876,10 @@ def _attempt(xcmd, gcode, consent, logf, creds=None, chosen=None):
         err("connection did not succeed; last errors:")
         for e in errors[-4:]:
             err("  " + e.split("] - ", 1)[-1][:160])
+        if creds and any("RDSTLS_RESULT_LOGON_FAILURE" in e for e in errors):
+            err("the session host rejected the username, domain or password. Use the same form the "
+                "web client accepts (DOMAIN\\name or you@company.com); repeated wrong passwords "
+                "can lock the account.")
     elif not connected and not errors:
         err(f"FreeRDP exited (status {proc.returncode}) without reporting an error; "
             "see the session log.")
@@ -883,13 +899,15 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
         if not user:
             last = remembered_user()
             try:
-                user = input(f"[win-app-linux] session-host username (e.g. you@company.com)"
+                user = input(f"[win-app-linux] session-host username (DOMAIN\\name or "
+                             f"you@company.com)"
                              f"{f' [Enter = {last}]' if last else ''}: ").strip() or last
             except EOFError:
                 user = last
             if not user:
                 err("the session host needs a username; pass -u/--user."); return 1
-        remember_user(user)
+        user, domain = split_user(user, domain)
+        remember_user(f"{domain}\\{user}" if domain else user)
         import getpass
         try:
             pw = getpass.getpass(f"[win-app-linux] password for {user} (not echoed): ")
@@ -913,7 +931,9 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
         # /from-stdin makes all three plain lines on its stdin (the pipe _attempt feeds), so the
         # password never touches the command line or a terminal. /sec:nla matches a setup known
         # to work against a pool that asks for the password.
-        base += ["/from-stdin", "/sec:nla"]
+        # /d: is always given, even empty: without it FreeRDP fills in 'AzureAD' and appends the
+        # answer to that (CONTOSO would become AzureADCONTOSO).
+        base += ["/from-stdin", "/sec:nla", f"/d:{creds[1]}"]
     if debug:
         global TRACE
         TRACE = True
@@ -1267,10 +1287,10 @@ def main():
                        dest="cloud", help="force commercial Azure")
     ap.add_argument("-u", "--user", metavar="USER",
                     help="session-host username for hosts that take a password "
-                         "(e.g. you@company.com); asked for and remembered otherwise. "
+                         "(DOMAIN\\name or you@company.com); asked for and remembered otherwise. "
                          "'none' sends an empty name and domain and lets Windows ask")
     ap.add_argument("-d", "--domain", metavar="DOMAIN", default="",
-                    help="session-host domain (default: none; some pools want AzureAD)")
+                    help="session-host domain, if not given as DOMAIN\\name (default: none)")
     ap.add_argument("-b", "--gov-scope", action="store_true",
                     help="request the Gov AVD resource scope (try only if the token step fails)")
     ap.add_argument("--debug", action="store_true",
