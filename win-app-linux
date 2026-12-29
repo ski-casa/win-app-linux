@@ -843,11 +843,10 @@ def _attempt(xcmd, gcode, consent, logf, creds=None, chosen=None):
                 try:                                   # an empty line makes FreeRDP give up
                     proc.stdin.write((code or "") + "\n")   # rather than wait on stdin forever
                     if browse == 1 and code and creds:
-                        # The host's Username/Domain prompts read stdin next; queue the answers.
-                        # The Password prompt goes straight to the terminal (/dev/tty).
-                        proc.stdin.write(f"{creds[0]}\n{creds[1]}\n")
-                        info(f"session host: signing in as {creds[0] or '(no username)'} — type "
-                             "your password at the Password: prompt below (it is not echoed)")
+                        # The host's Username/Domain/Password prompts read stdin next (in that
+                        # order, all from stdin with /from-stdin); queue the answers.
+                        proc.stdin.write(f"{creds[0]}\n{creds[1]}\n{creds[2]}\n")
+                        info(f"session host: signing in as {creds[0] or '(no username)'}")
                     proc.stdin.flush()
                 except BrokenPipeError:
                     pass
@@ -879,8 +878,8 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
         err(f"could not find a gateway hostname in {rdpw}."); sys.exit(1)
     creds = None
     if host_needs_password(text) and user == "none":
-        creds = ("", "")                   # answer the prompts with nothing: the host may have
-    elif host_needs_password(text):        # registered the redirect without a username
+        creds = ("", "", "")               # answer the prompts with nothing and let Windows ask
+    elif host_needs_password(text):
         if not user:
             last = remembered_user()
             try:
@@ -891,9 +890,14 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
             if not user:
                 err("the session host needs a username; pass -u/--user."); return 1
         remember_user(user)
-        # The host's AVD agent checks the redirect against the identity the broker registered:
-        # the Entra UPN, with domain 'AzureAD' (FreeRDP's own default), whatever the host's join.
-        creds = (user, domain or "AzureAD")
+        import getpass
+        try:
+            pw = getpass.getpass(f"[win-app-linux] password for {user} (not echoed): ")
+        except EOFError:
+            pw = ""
+        if not pw:
+            err("the session host needs a password."); return 1
+        creds = (user, domain or "", pw)
     fp = verify_cert(gw)
     info(f"gateway {gw}: certificate verified (chain + hostname); pinning sha256 {fp}")
 
@@ -904,6 +908,12 @@ def connect(rdpw, cloud, gov_scope, extra, debug, fr, display, user=None, domain
     base = [rdpw, "/smartcard",
             f"/cert:tofu,fingerprint:sha256:{fp}",
             "/log-filters:com.freerdp.utils.passphrase:OFF"]
+    if creds:
+        # FreeRDP asks for the host's Username, Domain and Password after the broker's reply;
+        # /from-stdin makes all three plain lines on its stdin (the pipe _attempt feeds), so the
+        # password never touches the command line or a terminal. /sec:nla matches a setup known
+        # to work against a pool that asks for the password.
+        base += ["/from-stdin", "/sec:nla"]
     if debug:
         global TRACE
         TRACE = True
@@ -1260,11 +1270,14 @@ def main():
                          "(e.g. you@company.com); asked for and remembered otherwise. "
                          "'none' sends an empty name and domain and lets Windows ask")
     ap.add_argument("-d", "--domain", metavar="DOMAIN", default="",
-                    help="session-host domain (default: AzureAD, which AVD hosts expect)")
+                    help="session-host domain (default: none; some pools want AzureAD)")
     ap.add_argument("-b", "--gov-scope", action="store_true",
                     help="request the Gov AVD resource scope (try only if the token step fails)")
     ap.add_argument("--debug", action="store_true",
                     help="run FreeRDP at DEBUG level (logs tokens — troubleshooting only)")
+    ap.add_argument("--freerdp", metavar="PATH",
+                    help="use this xfreerdp binary (e.g. a build from source) instead of the "
+                         "distro's or the Flatpak")
     ap.add_argument("--flatpak", action="store_true",
                     help=f"use (or with --install, install) the Flatpak FreeRDP {FLATPAK_FREERDP} "
                          "even if the distro has FreeRDP 3")
@@ -1329,7 +1342,15 @@ def main():
     info(f"cloud: {'Azure Government' if cloud_sel == 'gov' else 'commercial Azure'}"
          + (" (auto-detected)" if not args.cloud else ""))
 
-    fr = check_freerdp(args.flatpak)
+    if args.freerdp:                       # a specific build, e.g. one compiled from source
+        path = os.path.abspath(args.freerdp)
+        if not os.access(path, os.X_OK):
+            err(f"not an executable: {path}"); return 1
+        fr = {"kind": "native", "path": path, "ver": _version_of([path])}
+        if not _usable(fr):
+            err(f"{path} does not report FreeRDP 3"); return 1
+    else:
+        fr = check_freerdp(args.flatpak)
     if not fr:
         return 1
 
